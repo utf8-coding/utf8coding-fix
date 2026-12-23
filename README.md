@@ -12,9 +12,9 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 在 PowerShell 中直接运行 `teamtype.exe share` 或 `teamtype.exe join`。Windows 和 Linux 使用相同的共享码和编辑历史，支持离线修改、重启恢复和带操作 ID 的重试。现有 VS Code 扩展仍通过 `teamtype client` 连接本机进程。
 
-[下载 Windows 程序](https://github.com/utf8-coding/teamtype-windows/releases/tag/v0.1.3_canary) · [交给 Agent 安装](https://github.com/utf8-coding/teamtype-wrapper/releases/tag/v0.1.3_canary) · [Linux 版本](https://github.com/utf8-coding/utf8coding-fix/releases/tag/v0.1.2_beta)
+[下载 Windows 程序](https://github.com/utf8-coding/utf8coding-fix/releases/tag/v0.1.3_canary) · [交给 Agent 安装](https://github.com/utf8-coding/teamtype-wrapper/releases/tag/v0.1.3_canary) · [Linux 版本](https://github.com/utf8-coding/utf8coding-fix/releases/tag/v0.1.2_beta)
 
-这是从 [utf8coding-fix](https://github.com/utf8-coding/utf8coding-fix) 派生的独立仓库，基于上游 [Teamtype 0.9.3](https://github.com/teamtype/teamtype/tree/v0.9.3)。AI 编写了 Windows 适配代码和持久化修复。保留原作者署名，沿用 AGPL-3.0-or-later 许可。
+这是 `utf8coding-fix` 的 `windows-canary` 分支，基于 [Linux Beta](https://github.com/utf8-coding/utf8coding-fix/tree/linux-beta) 和上游 [Teamtype 0.9.3](https://github.com/teamtype/teamtype/tree/v0.9.3)。AI 编写了 Windows 适配代码和持久化修复。保留原作者署名，沿用 AGPL-3.0-or-later 许可。
 
 ### Build for Windows
 

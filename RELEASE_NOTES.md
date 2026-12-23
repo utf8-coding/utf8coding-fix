@@ -2,7 +2,7 @@
 
 ### 从 Windows 加入项目
 
-1. 下载 [Windows x64 程序包](https://github.com/utf8-coding/teamtype-windows/releases/download/v0.1.3_canary/teamtype-x86_64-pc-windows-gnu.tar.gz)，解压到项目之外。把 `teamtype.exe` 所在目录加入用户 `Path`，重新打开终端和 VS Code。
+1. 下载 [Windows x64 程序包](https://github.com/utf8-coding/utf8coding-fix/releases/download/v0.1.3_canary/teamtype-x86_64-pc-windows-gnu.tar.gz)，解压到项目之外。把 `teamtype.exe` 所在目录加入用户 `Path`，重新打开终端和 VS Code。
 2. 在空目录里创建 `.teamtype` 文件夹，把收到的完整一行 `peer=...` 保存为 `.teamtype\config`，使用 UTF-8 编码。
 3. 在项目目录运行 `teamtype join`，等文件出现后用 VS Code 打开。下次继续协作时，在原目录运行同一条命令就可以了。
 
