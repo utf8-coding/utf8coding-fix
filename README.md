@@ -8,7 +8,12 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 <img src="https://raw.githubusercontent.com/teamtype/teamtype-design/refs/heads/main/logo/regular/on-light.svg" width="250px">
 
-## utf8coding-fix · Teamtype 0.9.3 的 Linux 修复版
+## utf8coding-fix · Teamtype 0.9.3 修复版
+
+| 平台 | 下载 | 源码分支 |
+| --- | --- | --- |
+| Linux x86-64 / ARM64 | [v0.1.2_beta](https://github.com/utf8-coding/utf8coding-fix/releases/tag/v0.1.2_beta) | [linux-beta](https://github.com/utf8-coding/utf8coding-fix/tree/linux-beta) |
+| Windows x64 | [v0.1.3_canary](https://github.com/utf8-coding/utf8coding-fix/releases/tag/v0.1.3_canary) | [windows-canary](https://github.com/utf8-coding/utf8coding-fix/tree/windows-canary) |
 
 旧版有时会在重启后把同一段文字插入两次。接收端已经改了工作文件，编辑历史还没保存就退出，重启时会把这段文字当作一次新的离线输入。这个版本先把操作写入磁盘，再更新工作文件和通知其他节点。重启时先恢复未完成的写入，再读取真正的离线修改。
 
