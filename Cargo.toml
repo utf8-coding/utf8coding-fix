@@ -18,7 +18,7 @@ authors = [
     "Caleb Maclennan <caleb@alerque.com>",
 ]
 homepage = "https://teamtype.github.io/teamtype/"
-repository = "https://github.com/utf8-coding/teamtype"
+repository = "https://github.com/utf8-coding/utf8coding-fix"
 license = "AGPL-3.0-or-later"
 edition = "2024"
 rust-version = "1.89.0"

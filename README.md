@@ -8,11 +8,13 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 <img src="https://raw.githubusercontent.com/teamtype/teamtype-design/refs/heads/main/logo/regular/on-light.svg" width="250px">
 
-## Linux Beta · utf8-coding/teamtype
+## utf8coding-fix · Teamtype 0.9.3 的 Linux 修复版
 
-This AI-modified fork of [Teamtype 0.9.3](https://github.com/teamtype/teamtype/tree/v0.9.3) saves edits before sharing them, recovers interrupted writes without replaying an insertion as a new edit, and reduces memory spikes when opening long histories. Clients can also retry a keyed edit without applying it twice.
+旧版有时会在重启后把同一段文字插入两次。接收端已经改了工作文件，编辑历史还没保存就退出，重启时会把这段文字当作一次新的离线输入。这个版本先把操作写入磁盘，再更新工作文件和通知其他节点。重启时先恢复未完成的写入，再读取真正的离线修改。
 
-Download the [Linux x86-64 or ARM64 release](https://github.com/utf8-coding/teamtype/releases/tag/v0.1.2_beta). Stop the daemon, back up the project including `.teamtype`, replace the `teamtype` executable, and restart with the same command. Existing join addresses and the official VS Code extension still work. The original authors retain credit and the AGPL-3.0-or-later license applies.
+程序还会分批加载历史，定期保存快照。脚本可以带上操作 ID，在丢失响应后重试。详见 [Linux x86-64 / ARM64 下载、实测数据和迁移说明](https://github.com/utf8-coding/utf8coding-fix/releases/tag/v0.1.2_beta)。
+
+本分支基于 [Teamtype 0.9.3](https://github.com/teamtype/teamtype/tree/v0.9.3)，修复代码由 AI 编写。保留上游作者署名，沿用 AGPL-3.0-or-later 许可。以下是上游项目的原始说明。
 
 ## Upstream documentation
 
