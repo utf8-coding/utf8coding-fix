@@ -14,8 +14,9 @@ use std::{env, panic};
 use anyhow::bail;
 use anyhow::{Context, Result};
 use clap::{CommandFactory as _, FromArgMatches as _};
+#[cfg(unix)]
 use microxdg::XdgApp;
-use teamtype::jsonrpc_forwarder::{JSONRPCForwarder, UnixJSONRPCForwarder};
+use teamtype::jsonrpc_forwarder::{JSONRPCForwarder, LocalJSONRPCForwarder};
 use teamtype::{
     config::{self, AppConfig},
     daemon::Daemon,
@@ -192,7 +193,7 @@ fn parse_share_config(command: Commands, directory: PathBuf) -> AppConfig {
 }
 
 async fn run_client(directory: PathBuf) -> Result<()> {
-    let jsonrpc_forwarder = UnixJSONRPCForwarder {};
+    let jsonrpc_forwarder = LocalJSONRPCForwarder {};
     jsonrpc_forwarder
         .connection(&directory)
         .await
@@ -214,15 +215,24 @@ async fn trap_shutdown() {
             .await;
     };
 
-    #[cfg(not(unix))]
-    let termination = std::future::pending::<()>();
+    #[cfg(windows)]
+    let termination = async {
+        let mut close = signal::windows::ctrl_close().expect("register console close handler");
+        let mut interrupt = signal::windows::ctrl_break().expect("register Ctrl+Break handler");
+        let mut shutdown = signal::windows::ctrl_shutdown().expect("register shutdown handler");
+        tokio::select! {
+            _ = close.recv() => (),
+            _ = interrupt.recv() => (),
+            _ = shutdown.recv() => (),
+        }
+    };
 
     tokio::select! {
         () = interruption => {
             info!("Got SIGINT (Ctrl+C), shutting down");
         }
         () = termination => {
-            info!("Got SIGTERM, shutting down");
+            info!("Shutdown requested, saving the document");
         }
     }
 }
@@ -263,6 +273,14 @@ fn get_temporary_directory(cli: &Cli) -> Result<Option<TempDir>> {
     }
 }
 
+#[cfg(windows)]
+fn get_app_cache_dir() -> Result<PathBuf> {
+    let dir = env::temp_dir().join("teamtype");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(unix)]
 fn get_app_cache_dir() -> Result<PathBuf> {
     let xdg = XdgApp::new("teamtype")?;
     let app_cache_dir = xdg.app_cache()?;

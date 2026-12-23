@@ -8,11 +8,17 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 <img src="https://raw.githubusercontent.com/teamtype/teamtype-design/refs/heads/main/logo/regular/on-light.svg" width="250px">
 
-## Linux Beta · utf8-coding/teamtype
+## Teamtype for Windows x64 · v0.1.3_canary
 
-This AI-modified fork of [Teamtype 0.9.3](https://github.com/teamtype/teamtype/tree/v0.9.3) saves edits before sharing them, recovers interrupted writes without replaying an insertion as a new edit, and reduces memory spikes when opening long histories. Clients can also retry a keyed edit without applying it twice.
+在 PowerShell 中直接运行 `teamtype.exe share` 或 `teamtype.exe join`。Windows 和 Linux 使用相同的共享码和编辑历史，支持离线修改、重启恢复和带操作 ID 的重试。现有 VS Code 扩展仍通过 `teamtype client` 连接本机进程。
 
-Download the [Linux x86-64 or ARM64 release](https://github.com/utf8-coding/teamtype/releases/tag/v0.1.2_beta). Stop the daemon, back up the project including `.teamtype`, replace the `teamtype` executable, and restart with the same command. Existing join addresses and the official VS Code extension still work. The original authors retain credit and the AGPL-3.0-or-later license applies.
+[下载 Windows 程序](https://github.com/utf8-coding/teamtype-windows/releases/tag/v0.1.3_canary) · [交给 Agent 安装](https://github.com/utf8-coding/teamtype-wrapper/releases/tag/v0.1.3_canary) · [Linux 版本](https://github.com/utf8-coding/utf8coding-fix/releases/tag/v0.1.2_beta)
+
+这是从 [utf8coding-fix](https://github.com/utf8-coding/utf8coding-fix) 派生的独立仓库，基于上游 [Teamtype 0.9.3](https://github.com/teamtype/teamtype/tree/v0.9.3)。AI 编写了 Windows 适配代码和持久化修复。保留原作者署名，沿用 AGPL-3.0-or-later 许可。
+
+### Build for Windows
+
+With Rust 1.93.1 and a Windows x64 toolchain, run `cargo build --locked --release -p teamtype --bin teamtype`. For cross-compilation from Linux, install MinGW-w64 and the Rust `x86_64-pc-windows-gnu` target, then append `--target x86_64-pc-windows-gnu`. The executable uses Windows system libraries. The bundled [iroh-quinn-udp patch](vendor/iroh-quinn-udp/CHANGES.md) handles systems with limited UDP socket options.
 
 ## Upstream documentation
 

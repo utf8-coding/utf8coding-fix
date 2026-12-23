@@ -27,8 +27,11 @@ impl AbsolutePath {
     }
 
     pub fn to_file_uri(&self) -> FileUri {
-        FileUri::try_from(format!("file://{}", self.0.display()))
-            .expect("Should be able to create File URI from absolute path")
+        FileUri(
+            Url::from_file_path(&self.0)
+                .expect("absolute file path")
+                .into(),
+        )
     }
 }
 
@@ -65,6 +68,30 @@ impl RelativePath {
         Self(path.into())
     }
 
+    #[cfg(windows)]
+    pub(crate) fn validate_windows(&self) -> anyhow::Result<()> {
+        for part in self.iter() {
+            let name = part.to_str().context("invalid Windows filename")?;
+            let stem = name
+                .split('.')
+                .next()
+                .unwrap()
+                .trim_end()
+                .to_ascii_uppercase();
+            if name.contains([':', '<', '>', '"', '|', '?', '*'])
+                || name.ends_with([' ', '.'])
+                || name.eq_ignore_ascii_case(".teamtype")
+                || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+                    && stem.len() == 4
+                    && stem.as_bytes()[3].is_ascii_digit())
+            {
+                bail!("Unsupported Windows project path {self}");
+            }
+        }
+        Ok(())
+    }
+
     pub fn try_from_absolute(base_dir: &Path, path: &AbsolutePath) -> Result<Self, anyhow::Error> {
         let shared_dir = path::absolute(base_dir).with_context(|| {
             format!(
@@ -72,10 +99,14 @@ impl RelativePath {
                 base_dir.display()
             )
         })?;
+        #[cfg(windows)]
+        let canonical = crate::sandbox::check_inside_base_dir_and_canonicalize(&shared_dir, path)?;
+        #[cfg(windows)]
+        let (path, shared_dir) = (&canonical, shared_dir.canonicalize()?);
         let relative_path = path.strip_prefix(&shared_dir).with_context(|| {
             format!(
-                "The path {path} is not in the shared directory '{}'. Your plugin probably doesn't support opening files from multiple Teamtype directories.",
-                shared_dir.display()
+                "The path '{}' is not in the shared directory '{}'. Your plugin probably doesn't support opening files from multiple Teamtype directories.",
+                path.display(), shared_dir.display()
             )
         })?;
 
@@ -83,6 +114,14 @@ impl RelativePath {
             bail!("base_dir was equal to path when computing relative path");
         }
 
+        #[cfg(windows)]
+        {
+            // Keep both Automerge keys and postcard cursor messages in the peer's slash format.
+            let path = Self::new(&relative_path.to_string_lossy().replace('\\', "/"));
+            path.validate_windows()?;
+            Ok(path)
+        }
+        #[cfg(unix)]
         Ok(Self(relative_path.to_path_buf()))
     }
 
@@ -94,7 +133,10 @@ impl RelativePath {
 
 impl From<&RelativePath> for Prop {
     fn from(val: &RelativePath) -> Self {
-        Self::Map(val.0.display().to_string())
+        let name = val.0.display().to_string();
+        #[cfg(windows)]
+        let name = name.replace('\\', "/");
+        Self::Map(name)
     }
 }
 
@@ -105,11 +147,25 @@ pub struct FileUri(String);
 
 impl FileUri {
     pub fn to_absolute_path(&self) -> AbsolutePath {
-        let path_buf = Url::parse(self)
-            .expect("Should be able to parse file:// URL as Url")
-            .to_file_path()
-            .expect("Should be able to convert Url to PathBuf");
-        AbsolutePath::try_from(path_buf).expect("File URI should contain an absolute path")
+        Self::parse_path(self).expect("validated local file URI")
+    }
+
+    fn parse_path(uri: &str) -> anyhow::Result<AbsolutePath> {
+        #[cfg(windows)]
+        let uri = if uri.as_bytes().get(8).is_some_and(u8::is_ascii_alphabetic)
+            && uri
+                .get(9..12)
+                .is_some_and(|s| s.eq_ignore_ascii_case("%3a"))
+        {
+            std::borrow::Cow::Owned(format!("{}:{}", &uri[..9], &uri[12..]))
+        } else {
+            std::borrow::Cow::Borrowed(uri)
+        };
+        let url = Url::parse(uri.as_ref())?;
+        AbsolutePath::try_from(
+            url.to_file_path()
+                .map_err(|()| anyhow::anyhow!("Invalid local file URI"))?,
+        )
     }
 }
 
@@ -119,19 +175,35 @@ impl TryFrom<String> for FileUri {
     fn try_from(string: String) -> Result<Self, Self::Error> {
         // TODO: Could be written simpler?
         if string.starts_with("file:///") {
-            // Use the url crate to properly URL encode the path (spaces should be "%20", for example).
-            Ok(Self(
-                Url::parse(&string)
-                    .expect("Should be able to parse file:// URL")
-                    .to_string(),
-            ))
+            let _ = Self::parse_path(&string)?;
+            Ok(Self(Url::parse(&string)?.to_string()))
         } else {
             bail!("File URI '{string}' does not start with 'file:///'");
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+#[test]
+fn windows_editor_and_peer_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("sub").join("论文 #1.txt");
+    let absolute = AbsolutePath::try_from(file).unwrap();
+    assert_eq!(absolute.to_file_uri().to_absolute_path(), absolute);
+    let relative = RelativePath::try_from_absolute(dir.path(), &absolute).unwrap();
+    assert_eq!(Prop::from(&relative), Prop::Map("sub/论文 #1.txt".into()));
+    assert!(FileUri::try_from("file:///no-drive".to_string()).is_err());
+    for path in [
+        ".TEAMTYPE/config",
+        "dir/name:stream",
+        "nul.txt",
+        "sub/file.",
+    ] {
+        assert!(RelativePath::new(path).validate_windows().is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
 mod test {
     use super::*;
 

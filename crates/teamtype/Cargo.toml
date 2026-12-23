@@ -68,7 +68,6 @@ ignore = "0.4"
 iroh = "0.35"
 # We cannot bump to 0.8 because Iroh 0.35's netwatcher usage causes mismatched types on macOS.
 magic-wormhole = "0.7"
-microxdg = "0.2"
 operational-transform = "0.6"
 path-clean = "1"
 # We have to match types exposed by Iroh 0.3x.
@@ -80,6 +79,12 @@ sha2 = "0.10"
 tempfile.workspace = true
 tracing.workspace = true
 url = "2"
+
+[target.'cfg(unix)'.dependencies]
+microxdg = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
 
 [dependencies.clap]
 version = "4.5"

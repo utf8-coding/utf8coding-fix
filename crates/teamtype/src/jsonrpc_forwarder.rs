@@ -15,19 +15,26 @@
 //! - takes content-length encoded data from stdin (as sent by an LSP client) and writes it
 //!   "unpacked" to the socket
 
+#[cfg(unix)]
+use std::env;
 use std::path::Path;
-use std::{env, process, str};
+use std::{process, str};
 
 use anyhow::Context;
 use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 use tokio::io;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
+#[cfg(unix)]
 use tokio::net::UnixStream;
+#[cfg(unix)]
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio_util::bytes::{Buf, BytesMut};
 use tokio_util::codec::{Decoder, Encoder, FramedRead, FramedWrite, LinesCodec};
 
+#[cfg(unix)]
 use super::editor::strip_current_dir;
 
 // TODO: Put these defaults to a module accessible by config.rs as well.
@@ -71,10 +78,37 @@ pub trait JSONRPCForwarder<
     }
 }
 
-pub struct UnixJSONRPCForwarder {}
+pub struct LocalJSONRPCForwarder {}
+#[cfg(unix)]
+pub use LocalJSONRPCForwarder as UnixJSONRPCForwarder;
+
+#[cfg(windows)]
+type OwnedReadHalf = io::ReadHalf<NamedPipeClient>;
+#[cfg(windows)]
+type OwnedWriteHalf = io::WriteHalf<NamedPipeClient>;
+
+#[cfg(windows)]
+async fn connect_pipe(path: &Path) -> anyhow::Result<NamedPipeClient> {
+    let id = std::fs::read_to_string(path)
+        .context("Start teamtype share or join in this project first")?;
+    anyhow::ensure!(
+        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid Teamtype pipe marker"
+    );
+    let name = crate::windows::pipe_name(&id);
+    for _ in 0..100 {
+        match ClientOptions::new().open(&name) {
+            Err(e) if e.raw_os_error() == Some(231) => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await
+            }
+            result => return Ok(result?),
+        }
+    }
+    anyhow::bail!("Teamtype editor pipe is busy")
+}
 
 #[async_trait]
-impl JSONRPCForwarder<OwnedReadHalf, OwnedWriteHalf> for UnixJSONRPCForwarder {
+impl JSONRPCForwarder<OwnedReadHalf, OwnedWriteHalf> for LocalJSONRPCForwarder {
     async fn connect_stream(
         &self,
         directory: &Path,
@@ -89,15 +123,20 @@ impl JSONRPCForwarder<OwnedReadHalf, OwnedWriteHalf> for UnixJSONRPCForwarder {
         // The extra song and dance to change into the parent directory first is not needed by our CLI
         // (which already changes to that location) but it will make this API usable when linked as a
         // library without changing the parent thread's location for keeps.
-        let previous_cwd = env::current_dir()?;
-        env::set_current_dir(
-            socket_path
-                .parent()
-                .context("Invalid socket creation location")?,
-        )?;
-        let stream = UnixStream::connect(strip_current_dir(&socket_path)).await?;
-        env::set_current_dir(previous_cwd)?;
-        let (socket_read, socket_write) = stream.into_split();
+        #[cfg(unix)]
+        let (socket_read, socket_write) = {
+            let previous_cwd = env::current_dir()?;
+            env::set_current_dir(
+                socket_path
+                    .parent()
+                    .context("Invalid socket creation location")?,
+            )?;
+            let stream = UnixStream::connect(strip_current_dir(&socket_path)).await?;
+            env::set_current_dir(previous_cwd)?;
+            stream.into_split()
+        };
+        #[cfg(windows)]
+        let (socket_read, socket_write) = io::split(connect_pipe(&socket_path).await?);
         let socket_read = FramedRead::new(socket_read, LinesCodec::new());
         let socket_write = FramedWrite::new(socket_write, LinesCodec::new());
         Ok((socket_read, socket_write))

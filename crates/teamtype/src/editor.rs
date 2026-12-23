@@ -6,32 +6,41 @@
 
 //! This module is all about daemon to editor communication.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::{env, fs};
 
-use anyhow::bail;
-use anyhow::{Context, Result};
+use anyhow::Result;
+#[cfg(unix)]
+use anyhow::{Context, bail};
 use futures::StreamExt;
-use tokio::{
-    io::WriteHalf,
-    net::{UnixListener, UnixStream},
-};
+use tokio::io::WriteHalf;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeServer as EditorStream;
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream as EditorStream};
 use tokio_util::{
     bytes::BytesMut,
     codec::{Decoder, Encoder, FramedRead, FramedWrite, LinesCodec},
 };
-use tracing::{debug, error, info};
+#[cfg(unix)]
+use tracing::debug;
+use tracing::{error, info};
 
 use crate::daemon::{DocMessage, DocumentActorHandle};
 use crate::editor_protocol::{
     EditorProtocolMessageError, IncomingMessage, JSONRPCResponse, OutgoingMessage,
 };
+#[cfg(unix)]
 use crate::sandbox;
 
 pub type EditorId = usize;
 
-pub type EditorWriter = FramedWrite<WriteHalf<UnixStream>, OutgoingProtocolCodec>;
+pub type EditorWriter = FramedWrite<WriteHalf<EditorStream>, OutgoingProtocolCodec>;
 
 #[derive(Debug)]
 pub struct OutgoingProtocolCodec;
@@ -61,6 +70,7 @@ impl Decoder for IncomingProtocolCodec {
     }
 }
 
+#[cfg(unix)]
 fn is_user_readable_only(socket_path: &Path) -> Result<()> {
     let parent_dir = socket_path
         .parent()
@@ -85,6 +95,7 @@ fn is_user_readable_only(socket_path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 pub(crate) fn strip_current_dir(path: &Path) -> PathBuf {
     let Ok(cwd) = env::current_dir() else {
         return path.to_path_buf();
@@ -96,6 +107,7 @@ pub(crate) fn strip_current_dir(path: &Path) -> PathBuf {
 /// # Panics
 ///
 /// Will panic if we fail to listen on the socket, or if we fail to accept an incoming connection.
+#[cfg(unix)]
 pub fn spawn_socket_listener(
     socket_path: &Path,
     document_handle: DocumentActorHandle,
@@ -161,8 +173,41 @@ pub fn spawn_socket_listener(
     Ok(())
 }
 
+#[cfg(windows)]
+pub fn spawn_socket_listener(
+    socket_path: &Path,
+    document_handle: DocumentActorHandle,
+    _bool_prompter: &dyn Fn(&str) -> Result<bool>,
+) -> Result<()> {
+    // A new private name on every launch makes a stale marker harmless after a crash.
+    let id = format!("{:032x}", rand::random::<u128>());
+    let mut listener = crate::windows::pipe(&id, true)?;
+    crate::durable::atomic_write(socket_path, id.as_bytes())?;
+    tokio::spawn(async move {
+        loop {
+            if let Err(error) = listener.connect().await {
+                if error.raw_os_error() != Some(232) {
+                    panic!("Accept named pipe: {error}");
+                }
+                // The client closed its handle before ConnectNamedPipe finished.
+                listener = crate::windows::pipe(&id, false).expect("reopen editor pipe");
+                continue;
+            }
+            let connected = listener;
+            listener = crate::windows::pipe(&id, false).expect("create next editor pipe");
+            let editor_id = document_handle.clone().next_editor_id();
+            tokio::spawn(handle_editor_connection(
+                connected,
+                document_handle.clone(),
+                editor_id,
+            ));
+        }
+    });
+    Ok(())
+}
+
 async fn handle_editor_connection(
-    stream: UnixStream,
+    stream: EditorStream,
     document_handle: DocumentActorHandle,
     editor_id: EditorId,
 ) {

@@ -1265,7 +1265,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "e2e-tests"
-version = "0.1.2-beta"
+version = "0.1.3-canary"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2425,15 +2425,13 @@ dependencies = [
 [[package]]
 name = "iroh-quinn-udp"
 version = "0.5.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c53afaa1049f7c83ea1331f5ebb9e6ebc5fdd69c468b7a22dd598b02c9bcc973"
 dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
  "socket2 0.5.10",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4637,7 +4635,7 @@ dependencies = [
 
 [[package]]
 name = "teamtype"
-version = "0.1.2-beta"
+version = "0.1.3-canary"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4675,6 +4673,7 @@ dependencies = [
  "tracing-test",
  "url",
  "vergen-git2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

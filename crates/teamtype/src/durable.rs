@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -18,6 +19,10 @@ use crate::document::{Content, Document};
 use crate::history;
 use crate::path::RelativePath;
 use crate::sandbox::check_inside_base_dir_and_canonicalize;
+#[cfg(windows)]
+use crate::windows::replace;
+#[cfg(unix)]
+use std::fs::rename as replace;
 
 type Hash = [u8; 32];
 fn hash(bytes: &[u8]) -> Hash {
@@ -25,7 +30,11 @@ fn hash(bytes: &[u8]) -> Hash {
 }
 
 fn sync_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
     File::open(path)?.sync_all()?;
+    // Windows has no directory fsync. We flush each file and use write-through renames instead.
+    #[cfg(windows)]
+    ensure!(path.is_dir(), "missing transaction directory");
     Ok(())
 }
 
@@ -39,12 +48,22 @@ fn ensure_parent(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("missing parent")?;
     let mut tmp = NamedTempFile::new_in(dir)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
+    #[cfg(unix)]
     tmp.persist(path)?;
+    #[cfg(windows)]
+    {
+        let (file, source) = tmp.keep()?;
+        drop(file);
+        if let Err(error) = replace(&source, path) {
+            let _ = fs::remove_file(&source);
+            return Err(error.into());
+        }
+    }
     sync_dir(dir)
 }
 
@@ -118,7 +137,15 @@ impl Store {
         let base = base.canonicalize()?;
         let dir = base.join(".teamtype");
         ensure!(dir.canonicalize()? == dir, "invalid Teamtype directory");
+        #[cfg(unix)]
         let lock = File::open(&dir)?;
+        #[cfg(windows)]
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("writer.lock"))?;
         lock.try_lock()
             .context("another Teamtype daemon owns the project")?;
         let mut store = Self {
@@ -144,7 +171,7 @@ impl Store {
             let tx: Commit = postcard::from_bytes(&raw[32..])?;
             drop(raw);
             ensure!(
-                tx.stage.starts_with("share-stage-") && !tx.stage.contains('/'),
+                tx.stage.starts_with("share-stage-") && !tx.stage.contains(['/', '\\', ':']),
                 "invalid stage"
             );
             store.install(&tx, true)?;
@@ -258,6 +285,8 @@ impl Store {
                 && !path.as_os_str().is_empty(),
             "invalid project path"
         );
+        #[cfg(windows)]
+        path.validate_windows()?;
         let dest = check_inside_base_dir_and_canonicalize(&self.base, &self.base.join(path))?;
         ensure!(!dest.starts_with(&self.dir), "invalid project path");
         Ok(dest)
@@ -392,6 +421,7 @@ impl Store {
             }
             let parent = dest.parent().context("missing parent")?;
             ensure_parent(parent)?;
+            #[cfg(unix)]
             ensure!(
                 parent.metadata()?.dev() == self.dir.metadata()?.dev(),
                 "cross-device project file"
@@ -468,7 +498,11 @@ impl Store {
             if let Some(expected) = update.after {
                 if digest == update.after {
                     // A participating editor saved this version after journal sync.
-                    File::open(&dest)?.sync_all()?;
+                    OpenOptions::new()
+                        .read(true)
+                        .write(cfg!(windows))
+                        .open(&dest)?
+                        .sync_all()?;
                     sync_dir(dest.parent().unwrap())?;
                     fs::remove_file(&temp)?;
                     sync_dir(&stage)?;
@@ -478,9 +512,9 @@ impl Store {
                     ensure!(hash(&fs::read(&temp)?) == expected, "invalid staged file");
                 }
                 ensure_parent(dest.parent().unwrap())?;
-                fs::rename(&temp, &dest)?;
+                replace(&temp, &dest)?;
             } else if current.is_some() {
-                fs::rename(&dest, &temp)?;
+                replace(&dest, &temp)?;
             } else {
                 // Already deleted externally. Mark it installed before appending history.
                 File::create_new(&temp)?.sync_all()?;

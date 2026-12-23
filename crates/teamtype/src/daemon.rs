@@ -617,9 +617,16 @@ impl DocumentActor {
     }
 
     fn handle_watcher_event(&mut self, watcher_event: &WatcherEvent) {
-        let relative_file_path =
+        if watcher_event.event_type == WatcherEventType::Rescan {
+            return;
+        }
+        let Ok(relative_file_path) =
             RelativePath::try_from_path(&self.app_config.base_dir, &watcher_event.file_path)
-                .expect("Watcher event should have a path within the base directory");
+        else {
+            // A rename can invalidate the original path before this event is delivered.
+            // The delayed rescan will reconcile it with the current directory contents.
+            return;
+        };
 
         if self.owns(&relative_file_path) {
             match watcher_event.event_type {

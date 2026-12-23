@@ -8,6 +8,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::str::FromStr;
@@ -167,10 +168,9 @@ impl ConnectionManager {
             let metadata =
                 fs::metadata(&keyfile).expect("Expected to have access to metadata of the keyfile");
 
-            let current_permissions = metadata.permissions().mode();
-            let allowed_permissions = 0o100_600;
+            #[cfg(unix)]
             assert!(
-                current_permissions == allowed_permissions,
+                metadata.permissions().mode() == 0o100_600,
                 "For security reasons, please make sure to set the key file to user-readable only (set the permissions to 600)."
             );
 
@@ -199,10 +199,12 @@ impl ConnectionManager {
             let secret_key = SecretKey::generate(OsRng);
             let passphrase = SecretKey::generate(OsRng);
 
-            let mut file = OpenOptions::new()
+            let mut options = OpenOptions::new();
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut file = options
                 .create_new(true)
                 .write(true)
-                .mode(0o600)
                 .open(keyfile)
                 .expect("Should have been able to create key file that did not exist before");
 
@@ -210,6 +212,7 @@ impl ConnectionManager {
                 .expect("Failed to write to key file");
             file.write_all(&passphrase.to_bytes())
                 .expect("Failed to write to key file");
+            file.sync_all().expect("Failed to flush key file");
 
             (secret_key, passphrase)
         }

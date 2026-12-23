@@ -11,6 +11,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -86,8 +87,8 @@ pub fn create_dir(absolute_base_dir: &Path, absolute_dir_path: &Path) -> Result<
     let has_dir = canonical_dir_path.exists() && canonical_dir_path.is_dir();
     if !has_dir {
         fs::create_dir(&canonical_dir_path)?;
-        let permissions = fs::Permissions::from_mode(0o700);
-        fs::set_permissions(canonical_dir_path, permissions)?;
+        #[cfg(unix)]
+        fs::set_permissions(canonical_dir_path, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
@@ -124,7 +125,10 @@ pub fn enumerate_non_ignored_files(app_config: &AppConfig) -> Vec<PathBuf> {
                 .expect("Failed to get file name from path.")
                 .to_str()
                 .expect("Failed to convert OsStr to str");
-            !ignored_things.contains(&name) && !name.ends_with('~')
+            !ignored_things
+                .iter()
+                .any(|item| *item == name || (cfg!(windows) && item.eq_ignore_ascii_case(name)))
+                && !name.ends_with('~')
         })
         .build();
 
@@ -241,7 +245,7 @@ fn absolute_and_canonicalized(path: &Path) -> Result<PathBuf> {
     Ok(canonical_path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::symlink;
 

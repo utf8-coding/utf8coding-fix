@@ -107,7 +107,30 @@ impl Watcher {
                     // the entire project to check each one against ignore rules.
                     let private=self.app_config.base_dir.join(".teamtype");
                     if !event.paths.is_empty() && event.paths.iter().all(|p| p.starts_with(&private)) {continue;}
+                    #[cfg(windows)]
+                    if event.need_rescan() || event.paths.is_empty() {
+                        self.add_pending(&self.app_config.base_dir.clone(), WatcherEventType::Rescan);
+                        continue;
+                    }
                     match event.kind {
+                        // ReadDirectoryChangesW reports the two halves of renames separately.
+                        // A removed path can no longer be stat'ed. The debounced scan also
+                        // picks up descendants of removed directories.
+                        #[cfg(windows)]
+                        EventKind::Remove(RemoveKind::Any) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+                            self.maybe_removed(&event.paths[0]);
+                        }
+                        #[cfg(windows)]
+                        EventKind::Create(CreateKind::Any) | EventKind::Modify(ModifyKind::Name(RenameMode::To) | ModifyKind::Any) => {
+                            let path = &event.paths[0];
+                            if path.is_dir() {
+                                self.add_pending(path, WatcherEventType::Rescan);
+                            } else if matches!(event.kind, EventKind::Modify(ModifyKind::Any)) {
+                                self.maybe_modified(path);
+                            } else {
+                                self.maybe_created(path);
+                            }
+                        }
                         // The first child can be written before inotify registers
                         // the new directory. Schedule the normal filtered rescan.
                         EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder) => {
@@ -326,7 +349,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     async fn change() {
         let (_dir, dir_path, app_config) = create_temp_dir_and_app_config();
 

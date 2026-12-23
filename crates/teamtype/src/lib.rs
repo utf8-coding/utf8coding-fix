@@ -22,4 +22,6 @@ pub mod peer;
 pub mod sandbox;
 pub mod types;
 pub mod watcher;
+#[cfg(windows)]
+mod windows;
 pub mod wormhole;
