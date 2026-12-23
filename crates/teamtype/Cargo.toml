@@ -76,6 +76,7 @@ rand = "0.8"
 ropey = "1"
 rust-ini = "0.21"
 serde_json.workspace = true
+sha2 = "0.10"
 tempfile.workspace = true
 tracing.workspace = true
 url = "2"

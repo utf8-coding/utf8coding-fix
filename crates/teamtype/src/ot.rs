@@ -8,6 +8,7 @@
 
 use anyhow::{Context, Result};
 use operational_transform::OperationSeq;
+use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use crate::types::{EditorTextDelta, RevisionedEditorTextDelta, RevisionedTextDelta, TextDelta};
@@ -69,7 +70,8 @@ use crate::types::{EditorTextDelta, RevisionedEditorTextDelta, RevisionedTextDel
 pub struct OTServer {
     editor_revision: usize,
     daemon_revision: usize,
-    /// "Source of truth" operations.
+    /// Only the test assertions need an unbounded transcript.
+    #[cfg(test)]
     operations: Vec<OperationSeq>,
     /// Operations that we have sent to the editor, but we're not sure whether it has
     /// accepted them. We have to keep them around until we know for sure, so that we
@@ -97,6 +99,7 @@ impl OTServer {
     /// Called when the CRDT world makes a change to the document.
     pub fn apply_crdt_change(&mut self, delta: &TextDelta) -> Result<RevisionedEditorTextDelta> {
         // We can apply the change immediately.
+        #[cfg(test)]
         self.operations.push(delta.clone().into());
         self.editor_queue.push(delta.clone().into());
         self.daemon_revision += 1;
@@ -118,14 +121,25 @@ impl OTServer {
         &mut self,
         rev_editor_delta: RevisionedEditorTextDelta,
     ) -> Result<(TextDelta, Vec<RevisionedEditorTextDelta>)> {
-        let daemon_revision = rev_editor_delta.revision;
-        self.editor_revision += 1;
+        self.apply_editor_operation_checked(rev_editor_delta, None, false)
+    }
 
+    pub(crate) fn apply_editor_operation_checked(
+        &mut self,
+        rev_editor_delta: RevisionedEditorTextDelta,
+        base_hash: Option<&str>,
+        disk_reload: bool,
+    ) -> Result<(TextDelta, Vec<RevisionedEditorTextDelta>)> {
+        let daemon_revision = rev_editor_delta.revision;
         let mut op_seq: OperationSeq;
 
-        assert!(
+        anyhow::ensure!(
             daemon_revision <= self.daemon_revision,
-            "This must not happen, editor has seen a daemon revision from the future."
+            "unknown daemon revision"
+        );
+        anyhow::ensure!(
+            rev_editor_delta.delta.0.len() <= 1,
+            "unsupported multi-operation edit"
         );
 
         // The operation might apply to an older daemon revision.
@@ -134,9 +148,9 @@ impl OTServer {
         // But we at least we know that the editor has seen all daemon operations until
         // daemon_revision. So we can remove them from the editor queue.
         let daemon_operations_to_transform = self.daemon_revision - daemon_revision;
-        assert!(
+        anyhow::ensure!(
             self.editor_queue.len() >= daemon_operations_to_transform,
-            "Whoopsie, we don't have enough operations cached. Was this already processed?"
+            "expired daemon revision"
         );
         let seen_operations = self.editor_queue.len() - daemon_operations_to_transform;
         debug!(
@@ -149,25 +163,49 @@ impl OTServer {
                 daemon_operations_to_transform
             );
         }
-        let confirmed_queue = self.editor_queue.drain(..seen_operations);
+        let confirmed_queue = &self.editor_queue[..seen_operations];
+        let mut confirmed = self.last_confirmed_editor_content.clone();
         for confirmed_editor_op in confirmed_queue {
             debug!(
                 "Applying confirmed operation {:#?} to last confirmed editor content {:?}",
                 &confirmed_editor_op, &self.last_confirmed_editor_content
             );
-            self.last_confirmed_editor_content = Self::force_apply(
-                &self.last_confirmed_editor_content,
-                confirmed_editor_op.clone(),
+            confirmed = Self::force_apply(&confirmed, confirmed_editor_op.clone());
+        }
+        if let Some(expected) = base_hash {
+            anyhow::ensure!(
+                format!("{:x}", Sha256::digest(confirmed.as_bytes())) == expected,
+                "editor has a different base document"
             );
         }
         let rev_delta = RevisionedTextDelta::try_from_rev_ed_delta(
             rev_editor_delta,
-            &self.last_confirmed_editor_content,
+            &confirmed,
         )
         .context(
             "The edit received from the editor has a range that doesn't fit the current content",
         )?;
         op_seq = rev_delta.delta.into();
+        self.editor_queue.drain(..seen_operations);
+        self.editor_revision += 1;
+        self.last_confirmed_editor_content = confirmed;
+
+        // VS Code can notify a clean disk reload before receiving the daemon's
+        // edit notification. Only acknowledge an exact prefix of this editor's
+        // outstanding operations, never a dirty edit or an undo/redo event.
+        if disk_reload && base_hash.is_some() && !self.editor_queue.is_empty() {
+            let observed = Self::force_apply(&self.last_confirmed_editor_content, op_seq.clone());
+            let mut projected = self.last_confirmed_editor_content.clone();
+            for i in 0..self.editor_queue.len() {
+                projected = Self::force_apply(&projected, self.editor_queue[i].clone());
+                if projected == observed {
+                    self.last_confirmed_editor_content = observed;
+                    // The client still expects one revision per notification.
+                    self.editor_queue[..=i].fill(OperationSeq::default());
+                    return Ok((TextDelta::default(), self.deltas_for_editor()));
+                }
+            }
+        }
 
         debug!(
             "Applying incoming editor operation {:#?} to last confirmed editor content {:?}",
@@ -176,6 +214,7 @@ impl OTServer {
         self.last_confirmed_editor_content =
             Self::force_apply(&self.last_confirmed_editor_content, op_seq.clone());
         (op_seq, self.editor_queue) = transform_through_operations(op_seq, &self.editor_queue);
+        #[cfg(test)]
         self.operations.push(op_seq.clone());
         self.current_content = Self::force_apply(&self.current_content, op_seq.clone());
 
@@ -281,6 +320,29 @@ mod tests {
 
     mod ot_server_public_interface {
         use super::*;
+
+        #[test]
+        fn clean_reload_acknowledges_queue_but_typing_keeps_both_insertions() {
+            for reload in [false, true] {
+                let mut ot = OTServer::new("a".into());
+                ot.apply_crdt_change(&insert(1, "x")).unwrap();
+                let edit = rev_ed_delta_single(0, (0, 1), (0, 1), "x");
+                assert!(
+                    ot.apply_editor_operation_checked(edit.clone(), Some("stale"), reload)
+                        .is_err()
+                );
+                let base = format!("{:x}", Sha256::digest(b"a"));
+                let (change, answers) = ot
+                    .apply_editor_operation_checked(edit, Some(&base), reload)
+                    .unwrap();
+                assert_eq!(answers[0].revision, 1);
+                assert_eq!(
+                    change.apply_to("ax").unwrap(),
+                    if reload { "ax" } else { "axx" }
+                );
+                assert_eq!(answers[0].delta.0.is_empty(), reload);
+            }
+        }
 
         #[traced_test]
         #[test]

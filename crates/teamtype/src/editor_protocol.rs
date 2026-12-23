@@ -79,6 +79,11 @@ impl IncomingMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
 pub enum EditorProtocolMessageToEditor {
+    SaveEmpty {
+        uri: DocumentUri,
+        #[serde(rename = "operationId")]
+        operation_id: String,
+    },
     Edit {
         uri: DocumentUri,
         revision: usize,
@@ -127,6 +132,25 @@ pub enum EditorProtocolMessageFromEditor {
         uri: DocumentUri,
         revision: usize,
         delta: EditorTextDelta,
+        #[serde(
+            default,
+            rename = "operationId",
+            skip_serializing_if = "Option::is_none"
+        )]
+        operation_id: Option<String>,
+        #[serde(default, rename = "baseHash", skip_serializing_if = "Option::is_none")]
+        base_hash: Option<String>,
+        #[serde(default, rename = "diskReload")]
+        disk_reload: bool,
+        #[serde(default, rename = "saveEmpty")]
+        save_empty: bool,
+    },
+    ReplaceOnce {
+        uri: DocumentUri,
+        #[serde(rename = "operationId")]
+        operation_id: String,
+        old_text: String,
+        new_text: String,
     },
     Cursor {
         uri: DocumentUri,

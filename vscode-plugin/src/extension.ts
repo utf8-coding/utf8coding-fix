@@ -8,6 +8,7 @@ import * as cp from "child_process"
 import * as rpc from "vscode-jsonrpc/node"
 import * as path from "path"
 import * as fs from "fs"
+import {createHash, randomUUID} from "node:crypto"
 var Mutex = require("async-mutex").Mutex
 
 import {setCursor, getCursorInfo, drawCursors} from "./cursor"
@@ -46,6 +47,10 @@ interface Edit {
     uri: string
     revision: number
     delta: Delta[]
+    operationId?: string
+    baseHash?: string
+    diskReload?: boolean
+    saveEmpty?: boolean
 }
 
 interface Cursor {
@@ -71,8 +76,15 @@ interface Configuration {
 }
 
 interface DocumentOTState {
+    document: vscode.TextDocument
     revision: Revision
     content: string[]
+    text: string
+    version: number
+    opening?: Promise<void>
+    acknowledged?: Promise<boolean>
+    closing?: boolean
+    lastRequest?: string
 }
 
 class Client {
@@ -110,6 +122,15 @@ class Client {
         )
 
         this.connection.onNotification("edit", (edit) => processEditFromDaemon(this, edit))
+        this.connection.onNotification("saveEmpty", async ({uri, operationId}) => {
+            const state = this.ot_states[uri]
+            if (!state || state.lastRequest !== operationId || state.closing) return
+            const doc = state.document
+            if (doc.isClosed || doc.version !== state.version || doc.getText() !== "") return
+            try {
+                if (!await doc.save()) vscode.window.showErrorMessage(`Teamtype could not save ${uri}`)
+            } catch (e) {vscode.window.showErrorMessage(`Teamtype save failed: ${e}`)}
+        })
         this.connection.onNotification("cursor", processCursorFromDaemon)
 
         // Start the connection
@@ -120,10 +141,11 @@ class Client {
 let configurations: {[key: string]: Configuration} = {}
 let clients: Client[] = []
 
-// TODO: if we load from disk, this will also cause edits :-/
 let t0 = Date.now()
 const mutex = new Mutex()
-let expectedContentAfterRemoteEdit: string | null = null
+// Only events from this buffer belong to its pending workspace.applyEdit.
+type Snapshot = {version: number; text: string; changes: readonly vscode.TextDocumentContentChangeEvent[]; reload: boolean}
+const applying = new WeakMap<vscode.TextDocument, Snapshot[]>()
 
 const openType = new rpc.RequestType<{uri: string; content: string}, string, void>("open")
 const closeType = new rpc.RequestType<{uri: string}, string, void>("close")
@@ -234,9 +256,12 @@ export function contentAfterEdits(document: vscode.TextDocument, edits: vscode.T
 }
 
 async function processEditFromDaemon(client: Client, edit: Edit) {
+    const state = client.ot_states[edit.uri]
+    if (!state) return
     try {
         await mutex.runExclusive(async () => {
-            let revision = client.ot_states[edit.uri].revision
+            if (client.ot_states[edit.uri] !== state || state.closing || state.opening) return
+            const revision = state.revision
             if (edit.revision !== revision.editor) {
                 debug(`Received edit for revision ${edit.revision} (!= ${revision.editor}), ignoring`)
                 return
@@ -247,33 +272,42 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
             const uri = edit.uri
 
             const document = documentForUri(uri)
-            if (document) {
-                let textEdits = teamtypeDeltasToVSCodeTextEdits(document, edit.delta)
-                expectedContentAfterRemoteEdit = contentAfterEdits(document, textEdits)
-                let worked = await applyEdit(client, document, edit)
-                if (worked) {
+            if (document && document === state.document) {
+                // A queued user event has already changed this buffer. The OT
+                // server will resend its operation against the new revision.
+                if (document.version !== state.version) return
+                if (!edit.delta.length) {
                     revision.daemon += 1
-                    // Attempt auto-save to avoid the situation where one user closes a modified
-                    // document without saving, which will cause VS Code to undo the dirty changes.
-                    document.save()
-                } else {
-                    debug("rejected an applyEdit, sending empty delta")
-
-                    if (expectedContentAfterRemoteEdit === null) {
-                        // The user made an edit that resulted in the same content, we (wrongly) ignored it, and didn't
-                        // send it to the daemon.
-                        // We're going to accept this edge-case, but should increase the daemon revision, to simulate
-                        // a successful application of the remote edit.
-                        // TODO: We could even try to send out the edit again now!
-                        debug("the case")
-                        revision.daemon += 1
-                    } else {
-                        debug("the other case")
-                        // Otherwise, send back an empty delta (TODO I don't remember why?)
-                        let theEdit: Edit = {uri, revision: revision.daemon, delta: []}
-                        client.connection.sendRequest(editType, theEdit)
-                        revision.editor += 1
-                        expectedContentAfterRemoteEdit = null
+                    return
+                }
+                let textEdits = teamtypeDeltasToVSCodeTextEdits(document, edit.delta)
+                const expected = contentAfterEdits(document, textEdits)
+                const captured: Snapshot[] = []
+                applying.set(document, captured)
+                let worked = false
+                try {
+                    const workspaceEdit = new vscode.WorkspaceEdit()
+                    workspaceEdit.set(document.uri, textEdits)
+                    worked = await vscode.workspace.applyEdit(workspaceEdit)
+                } finally {
+                    applying.delete(document)
+                    if (client.ot_states[uri]?.revision === revision) {
+                        if (worked && (document.version > state.version || document.getText() === expected)) {
+                            revision.daemon += 1
+                            // The remote operation is already in the daemon. A split
+                            // notification or concurrent typing may change the result.
+                            state.version = document.version
+                            state.text = expected
+                            state.content = expected.split(/\r?\n/)
+                            const actual = document.getText()
+                            if (actual !== expected) sendResidual(client, uri, expected, actual)
+                            saveAcknowledged(client, document, state)
+                        } else if (captured.length) {
+                            // The rejected edit was never installed. These are local events.
+                            for (const change of captured) sendLocal(client, document, change)
+                        } else {
+                            sendDelta(client, uri, [])
+                        }
                     }
                 }
             } else {
@@ -312,27 +346,6 @@ async function processCursorFromDaemon(cursor: CursorFromDaemon) {
     }
 }
 
-async function applyEdit(client: Client, document: vscode.TextDocument, edit: Edit): Promise<boolean> {
-    let edits = []
-    for (const delta of edit.delta) {
-        const range = teamtypeRangeToVSCodeRange(document, delta.range)
-        let edit = new vscode.TextEdit(range, delta.replacement)
-        debug(`Edit applied to document ${decodeURI(document.uri.toString())}`)
-        edits.push(edit)
-    }
-    let workspaceEdit = new vscode.WorkspaceEdit()
-    workspaceEdit.set(document.uri, edits)
-    let worked = await vscode.workspace.applyEdit(workspaceEdit)
-
-    // TODO: Make this more efficient by replacing only the changed lines.
-    // The challenge with that is that we need to compute how many lines are
-    // left after the edit.
-    if (worked) {
-        updateContents(client, document)
-    }
-    return worked
-}
-
 function findOrCreateClient(name: string, directory: string): Client {
     // We re-use clients for configs with the same name and directory.
     for (let client of clients) {
@@ -354,19 +367,28 @@ function activateConfigForTextDocument(name: string, document: vscode.TextDocume
     const uri = document.uri.toString()
     debug("OPEN " + decodeURI(uri))
     const content = document.getText()
-    client.connection
-        .sendRequest(openType, {uri, content})
-        .then(() => {
-            client.ot_states[uri] = {
-                revision: new Revision(),
-                content: getLines(document),
-            }
+    const previous = client.ot_states[uri]
+    if (previous && !previous.closing) return
+    // Keep the open-time snapshot. Typing while open is in flight belongs
+    // to the following editor revisions, not to the initial document.
+    const state: DocumentOTState = {document, revision: new Revision(), content: getLines(document), text: content, version: document.version}
+    if (previous) {
+        // Queue the snapshot taken at reopen, even if the old close is still
+        // blocked on an earlier open. Later typing is queued behind this task.
+        void mutex.runExclusive(() => beginOpen(client, uri, state))
+    } else {
+        beginOpen(client, uri, state)
+    }
+}
 
-            updateContents(client, document)
-            debug("Successfully opened. Tracking changes.")
-        })
-        .catch(() => {
-            debug("OPEN failed")
+function beginOpen(client: Client, uri: string, state: DocumentOTState) {
+    client.ot_states[uri] = state
+    state.opening = client.connection
+        .sendRequest(openType, {uri, content:state.text})
+        .then(() => {state.opening = undefined})
+        .catch((e) => {
+            if (client.ot_states[uri] === state) delete client.ot_states[uri]
+            if (!String(e).includes("is ignored")) vscode.window.showErrorMessage(`Teamtype could not open ${uri}. Changes are not syncing. ${e}`)
         })
 }
 
@@ -383,6 +405,7 @@ async function processUserOpen(document: vscode.TextDocument) {
             const directory = findMarkerDirectory(path.dirname(filename), rootMarker)
             if (directory) {
                 activateConfigForTextDocument(name, document, directory)
+                return
             }
         }
     }
@@ -399,74 +422,112 @@ function clientTracksDocument(client: Client, document: vscode.TextDocument): bo
 function processUserClose(document: vscode.TextDocument) {
     for (let client of clientsForDocument(document)) {
         const uri = document.uri.toString()
-        client.connection.sendRequest(closeType, {uri})
-
-        delete client.ot_states[uri]
+        if (client.ot_states[uri].document === document) client.ot_states[uri].closing = true
+        void mutex.runExclusive(async () => {
+            const state = client.ot_states[uri]
+            if (!state || state.document !== document) return
+            await state.opening
+            if (client.ot_states[uri] !== state) return
+            delete client.ot_states[uri]
+            void client.connection.sendRequest(closeType, {uri}).catch(e => debug(String(e)))
+        })
     }
 }
 
-function isRemoteEdit(event: vscode.TextDocumentChangeEvent): boolean {
-    let actualContent = event.document.getText()
-    return actualContent === expectedContentAfterRemoteEdit
+function sendDelta(client: Client, uri: string, delta: Delta[], diskReload = false) {
+    const state = client.ot_states[uri]
+    const revision = state.revision
+    const request = {uri, revision: revision.daemon, delta, operationId: randomUUID(), diskReload, saveEmpty:true,
+        baseHash: createHash("sha256").update(state.text).digest("hex")}
+    state.lastRequest = request.operationId
+    const ack = client.connection.sendRequest(editType, request).then(() => true).catch((e) => {
+        vscode.window.showErrorMessage(`Error while sending edit to Teamtype daemon: ${e}`)
+        return false
+    })
+    // The daemon handles requests in order and checks the full base of each
+    // operation. A previous rejection must not disable all future saves.
+    state.acknowledged = ack
+    revision.editor += 1
 }
 
-// NOTE: We might get multiple events per document.version,
-// as the _state_ of the document might change (like isDirty).
+function saveAcknowledged(client: Client, document: vscode.TextDocument, state: DocumentOTState) {
+    const version = state.version
+    const uri = document.uri.toString()
+    void (state.acknowledged ?? Promise.resolve(true)).then(async ok => {
+        if (!ok || document.isClosed || client.ot_states[uri] !== state || document.version !== version) return
+        if (document.isDirty === false || !state.text) return
+        if (!await document.save()) vscode.window.showErrorMessage(`Teamtype could not save ${uri}`)
+    }).catch(e => vscode.window.showErrorMessage(`Teamtype save failed: ${e}`))
+}
+
+function sendLocal(client: Client, document: vscode.TextDocument, change: Snapshot) {
+    const uri = document.uri.toString()
+    const state = client.ot_states[uri]
+    if (change.version <= state.version) return
+    if (change.reload || change.version !== state.version + 1) {
+        sendResidual(client, uri, state.text, change.text, change.reload)
+    } else {
+        // VS Code supplies multi-cursor ranges in descending offset order.
+        for (const edit of change.changes) {
+            sendDelta(client, uri, [vsCodeChangeToTeamtypeDelta(state.content, edit)])
+            if (change.changes.length > 1) {
+                state.text = state.text.slice(0, edit.rangeOffset) + edit.text + state.text.slice(edit.rangeOffset + edit.rangeLength)
+            }
+        }
+    }
+    state.version = change.version
+    state.text = change.text
+    state.content = change.text.split(/\r?\n/)
+    saveAcknowledged(client, document, state)
+}
+
+function sendResidual(client: Client, uri: string, before: string, after: string, reload = false) {
+    const a = Array.from(before)
+    const b = Array.from(after)
+    let start = 0
+    while (start < a.length && a[start] === b[start]) start++
+    let end = a.length, next = b.length
+    while (end > start && next > start && a[end - 1] === b[next - 1]) {end--; next--}
+    const position = (n: number) => {
+        const lines = a.slice(0, n).join("").split("\n")
+        return {line: lines.length - 1, character: Array.from(lines[lines.length - 1]).length}
+    }
+    if (start !== end || start !== next) {
+        sendDelta(client, uri, [{range: {start: position(start), end: position(end)}, replacement: b.slice(start, next).join("")}], reload)
+    }
+    client.ot_states[uri].text = after
+    client.ot_states[uri].content = after.split(/\r?\n/)
+}
+
 function processUserEdit(event: vscode.TextDocumentChangeEvent) {
-    if (isRemoteEdit(event)) {
-        expectedContentAfterRemoteEdit = null
-        debug("Ignoring remote event (we have caused it)")
+    if (!event.contentChanges.length) return
+    const document = event.document
+    const active = clientsForDocument(document)
+    if (!active.length) return
+    const text = document.getText()
+    // VS Code can report the first keystroke before flipping isDirty. Only
+    // treat a clean event as a potential reload if the disk already matches.
+    let reload = false
+    if (!applying.has(document) && document.isDirty === false && event.reason === undefined && document.uri.scheme === "file") {
+        try {
+            reload = fs.readFileSync(document.fileName, "utf8") === text
+        } catch { /* A missing file is not a reload. */ }
+    }
+    const change = {version: document.version, text, changes: event.contentChanges, reload}
+    const pending = applying.get(document)
+    if (pending) {
+        pending.push(change)
         return
     }
-
-    for (let client of clientsForDocument(event.document)) {
-        mutex
-            .runExclusive(() => {
-                let document = event.document
-
-                // For some reason we get multiple events per edit caused by us.
-                // Let's actively skip the empty ones to make debugging output below less noisy.
-                if (event.contentChanges.length == 0) {
-                    if (document.isDirty == false) {
-                        debug("Ignoring empty docChange. (probably saving...)")
-                    }
-                    return
-                }
-
-                const uri = document.uri.toString()
-
-                let revision = client.ot_states[uri].revision
-
-                let edits = vsCodeChangeEventToTeamtypeEdits(client, event)
-
-                for (const theEdit of edits) {
-                    // interestingly this seems to block when it can't send
-                    client.connection.sendRequest(editType, theEdit).catch((e) => {
-                        vscode.window.showErrorMessage(
-                            `Error while sending edit to Teamtype daemon: ${e}. This is probably a bug in the VS Code plugin.`,
-                        )
-                    })
-                    revision.editor += 1
-
-                    debug(`sent edit for dR ${revision.daemon} (having edR ${revision.editor})`)
-                }
-
-                // TODO: Make this more efficient by replacing only the changed lines.
-                // The challenge with that is that we need to compute how many lines are
-                // left after the edit.
-                updateContents(client, document)
-
-                // Attempt auto-save to avoid the situation where one user closes a modified
-                // document without saving, which will cause VS Code to undo the dirty changes.
-                // If the document is empty, don't save - this will trigger a
-                // "The content of the file is newer." warning.
-                if (document.getText() !== "") {
-                    document.save()
-                }
-            })
-            .catch((e: Error) => {
-                vscode.window.showErrorMessage(`Error while sending edit to Teamtype daemon: ${e}`)
-            })
+    for (const client of active) {
+        mutex.runExclusive(async () => {
+            const state = client.ot_states[document.uri.toString()]
+            if (!state || state.document !== document) return
+            await state.opening
+            if (client.ot_states[document.uri.toString()] === state) sendLocal(client, document, change)
+        }).catch((e: Error) => {
+            vscode.window.showErrorMessage(`Error while sending edit to Teamtype daemon: ${e}`)
+        })
     }
 }
 
@@ -479,24 +540,6 @@ function processSelection(event: vscode.TextEditorSelectionChangeEvent) {
         })
         client.connection.sendNotification(cursorType, {uri, ranges})
     }
-}
-
-function vsCodeChangeEventToTeamtypeEdits(client: Client, event: vscode.TextDocumentChangeEvent): Edit[] {
-    let document = event.document
-    let uri = document.uri.toString()
-
-    let ot_state = client.ot_states[uri]
-    let revision = ot_state.revision
-
-    let content = ot_state.content
-    let edits = []
-
-    for (const change of event.contentChanges) {
-        let delta = vsCodeChangeToTeamtypeDelta(content, change)
-        let theEdit: Edit = {uri, revision: revision.daemon, delta: [delta]}
-        edits.push(theEdit)
-    }
-    return edits
 }
 
 function vsCodeChangeToTeamtypeDelta(content: string[], change: vscode.TextDocumentContentChangeEvent): Delta {
@@ -539,10 +582,6 @@ function debug(text: string) {
 function die(text: string): never {
     vscode.window.showErrorMessage(text)
     throw new Error(text)
-}
-
-function updateContents(client: Client, document: vscode.TextDocument) {
-    client.ot_states[document.uri.toString()].content = getLines(document)
 }
 
 function getLines(document: vscode.TextDocument): string[] {

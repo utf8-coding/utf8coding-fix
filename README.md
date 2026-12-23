@@ -8,6 +8,14 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 <img src="https://raw.githubusercontent.com/teamtype/teamtype-design/refs/heads/main/logo/regular/on-light.svg" width="250px">
 
+## Linux Beta · utf8-coding/teamtype
+
+This AI-modified fork of [Teamtype 0.9.3](https://github.com/teamtype/teamtype/tree/v0.9.3) saves edits before sharing them, recovers interrupted writes without replaying an insertion as a new edit, and reduces memory spikes when opening long histories. Clients can also retry a keyed edit without applying it twice.
+
+Download the [Linux x86-64 or ARM64 release](https://github.com/utf8-coding/teamtype/releases/tag/v0.1.2_beta). Stop the daemon, back up the project including `.teamtype`, replace the `teamtype` executable, and restart with the same command. Existing join addresses and the official VS Code extension still work. The original authors retain credit and the AGPL-3.0-or-later license applies.
+
+## Upstream documentation
+
 *Multiplayer mode for your text editor!*
 
 For complete end-user documentation see the [Teamtype Documentation][docs] site.

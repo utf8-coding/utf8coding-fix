@@ -122,7 +122,9 @@ fn formulate_version() -> Result<&'static str> {
     let git_describe = var("VERGEN_GIT_DESCRIBE")?;
     let describe_expression =
         Regex::new(r"^v(?<tag>\d+\.\d+\.\d+)-(?<counter>\d+)-g(?<sha>[0-9a-f]+)$")?;
-    let semver = if let Some(captures) = describe_expression.captures(&git_describe) {
+    let semver = if manifest_version.contains('-') {
+        manifest_version.replace('-', "_")
+    } else if let Some(captures) = describe_expression.captures(&git_describe) {
         if manifest_version != captures["tag"] {
             println!(
                 "cargo::warning=The most recent annotated tag '{}' does not match the manifest version '{}'.",
@@ -143,6 +145,7 @@ fn formulate_version() -> Result<&'static str> {
         .then_some("-dirty")
         .unwrap_or("");
     let git_sha_prefix = git_sha.get(..9).unwrap_or(&git_sha);
-    let version = format!("{semver} ({git_sha_prefix}{dirty_suffix} {commit_date})");
+    let version =
+        format!("{semver} (durable-v1 memory-v2 {git_sha_prefix}{dirty_suffix} {commit_date})");
     Ok(Box::leak(version.into_boxed_str()))
 }

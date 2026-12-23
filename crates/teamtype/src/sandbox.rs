@@ -186,7 +186,10 @@ pub fn ignored(app_config: &AppConfig, absolute_file_path: &Path) -> Result<bool
         .contains(&canonical_file_path))
 }
 
-fn check_inside_base_dir_and_canonicalize(base_dir: &Path, path: &Path) -> Result<PathBuf> {
+pub(crate) fn check_inside_base_dir_and_canonicalize(
+    base_dir: &Path,
+    path: &Path,
+) -> Result<PathBuf> {
     let canonical_base_dir = absolute_and_canonicalized(base_dir)?;
     let canonical_path = absolute_and_canonicalized(path)?;
 

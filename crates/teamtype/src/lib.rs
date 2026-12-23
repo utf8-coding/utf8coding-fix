@@ -9,9 +9,11 @@
 pub mod config;
 pub mod daemon;
 pub mod document;
+mod durable;
 pub mod editor;
 pub mod editor_connection;
 pub mod editor_protocol;
+mod history;
 pub mod jsonrpc_forwarder;
 pub mod logging;
 pub mod ot;

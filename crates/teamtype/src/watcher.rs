@@ -35,6 +35,7 @@ pub enum WatcherEventType {
     Created,
     Removed,
     Changed,
+    Rescan,
 }
 
 struct PendingEvent {
@@ -59,9 +60,8 @@ impl Watcher {
         let (tx, rx) = mpsc::channel(1);
         let mut watcher = notify::recommended_watcher(move |res: NotifyResult<Event>| {
             executor::block_on(async {
-                tx.send(res)
-                    .await
-                    .expect("Unable to send over mpsc channel from file watcher");
+                // Dropping the watcher on shutdown can race the final file event.
+                let _ = tx.send(res).await;
             });
         })
         .expect("Could not construct watcher");
@@ -94,15 +94,25 @@ impl Watcher {
                     // Remove triggered pending event.
                     self.pending_events.remove(&file_path);
 
-                    self.event_tx.send(WatcherEvent{
+                    if self.event_tx.send(WatcherEvent{
                         file_path,
                         event_type,
-                    }).await.expect("Channel closed");
+                    }).await.is_err() {return;}
                 }
                 event = self.notify_receiver.recv() => {
                     // TODO: Better errors?
-                    let event = event.unwrap().unwrap();
+                    let Some(event)=event else {return};
+                    let event=event.expect("file watcher failed");
+                    // A commit generates several private writes. Avoid walking
+                    // the entire project to check each one against ignore rules.
+                    let private=self.app_config.base_dir.join(".teamtype");
+                    if !event.paths.is_empty() && event.paths.iter().all(|p| p.starts_with(&private)) {continue;}
                     match event.kind {
+                        // The first child can be written before inotify registers
+                        // the new directory. Schedule the normal filtered rescan.
+                        EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder) => {
+                            self.add_pending(&event.paths[0], WatcherEventType::Rescan);
+                        }
                         EventKind::Create(CreateKind::File) => {
                             assert_eq!(event.paths.len(), 1);
                             self.maybe_created(&event.paths[0]);
@@ -119,8 +129,8 @@ impl Watcher {
                             RenameMode::Both,
                         )) => {
                             assert_eq!(event.paths.len(), 2);
-                            self.maybe_removed(&event.paths[0]);
-                            self.maybe_created(&event.paths[1]);
+                            if !event.paths[0].starts_with(&private) {self.maybe_removed(&event.paths[0]);}
+                            if !event.paths[1].starts_with(&private) {self.maybe_created(&event.paths[1]);}
                         }
                         // MacOS doesn't give us details on moving a file, so we need to infer what
                         // happened.

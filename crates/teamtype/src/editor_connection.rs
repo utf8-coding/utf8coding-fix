@@ -175,6 +175,9 @@ impl EditorConnection {
                 uri,
                 revision,
                 delta,
+                base_hash,
+                disk_reload,
+                ..
             } => {
                 debug!(
                     "Handling RevDelta from editor: revision {:#?}, delta {:#?}",
@@ -207,8 +210,8 @@ impl EditorConnection {
                     delta: delta.clone(),
                 };
 
-                let Ok((delta_for_crdt, rev_deltas_for_editor)) =
-                    ot_server.apply_editor_operation(rev_delta)
+                let Ok((delta_for_crdt, rev_deltas_for_editor)) = ot_server
+                    .apply_editor_operation_checked(rev_delta, base_hash.as_deref(), *disk_reload)
                 else {
                     return Err(EditorProtocolMessageError {
                         code: -1,
@@ -239,6 +242,13 @@ impl EditorConnection {
                     },
                     messages_to_editor,
                 ))
+            }
+            EditorProtocolMessageFromEditor::ReplaceOnce { .. } => {
+                Err(EditorProtocolMessageError {
+                    code: -1,
+                    message: "replaceOnce requires a durable request".into(),
+                    data: None,
+                })
             }
             EditorProtocolMessageFromEditor::Cursor { uri, ranges } => {
                 let uri = FileUri::try_from(uri.clone()).map_err(anyhow_err_to_protocol_err)?;
@@ -343,6 +353,10 @@ mod tests {
             editor_connection.message_from_editor(&EditorProtocolMessageFromEditor::Edit {
                 uri: format!("file://{}", file.display()),
                 revision: 0,
+                operation_id: None,
+                base_hash: None,
+                disk_reload: false,
+                save_empty: false,
                 delta: ed_delta_single((0, 3), (0, 3), "y"),
             });
         let (inside_message, messages_to_editor) = result.unwrap();

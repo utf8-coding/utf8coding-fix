@@ -19,7 +19,7 @@ use tracing::{debug, info};
 
 use crate::{
     path::RelativePath,
-    types::{EditorTextDelta, PatchEffect, TextDelta},
+    types::{PatchEffect, TextDelta, TextOp},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +60,10 @@ impl Document {
     pub fn load(bytes: &[u8]) -> Self {
         let doc =
             AutoCommit::load(bytes).expect("Failed to load Automerge document from given bytes");
+        Self::from_doc(doc)
+    }
+
+    pub(crate) fn from_doc(doc: AutoCommit) -> Self {
         let mut result = Self {
             files: HashMap::default(),
             doc,
@@ -76,6 +80,45 @@ impl Document {
     #[must_use]
     pub fn save_incremental(&mut self) -> Vec<u8> {
         self.doc.save_incremental()
+    }
+
+    /// Import offline edits on the old branch before replaying the exact saved changes.
+    pub(crate) fn replay(&mut self, bytes: &[u8], base: &[ChangeHash]) -> Result<Vec<u8>> {
+        let offline = self.doc.save_after(base);
+        crate::history::replay(&mut self.doc, bytes)?;
+        self.files.clear();
+        self.update_files();
+        Ok(offline)
+    }
+
+    /// File notifications are debounced. A peer update may win the race with
+    /// a local save that was made against the pre-sync version of the file.
+    pub(crate) fn merge_disk(
+        &mut self,
+        mut branch: Self,
+        changes: Vec<(RelativePath, Option<Vec<u8>>)>,
+    ) -> Result<()> {
+        for (path, data) in changes {
+            branch.import_disk(&path, data);
+        }
+        branch.files.clear();
+        self.doc.merge(&mut branch.doc)?;
+        drop(branch);
+        self.files.clear();
+        self.update_files();
+        Ok(())
+    }
+
+    pub(crate) fn import_disk(&mut self, path: &RelativePath, data: Option<Vec<u8>>) {
+        match data {
+            None => self.remove_file(path),
+            Some(data) => match String::from_utf8(data) {
+                Ok(text) => {
+                    self.update_text(&text, path);
+                }
+                Err(e) => self.set_file(Content::Bytes(e.into_bytes()), path),
+            },
+        }
     }
 
     #[must_use]
@@ -147,41 +190,31 @@ impl Document {
         delta: &TextDelta,
         file_path: &RelativePath,
     ) -> Result<()> {
-        // Update Automerge document.
-        let text_obj = self
-            .text_obj(file_path)
-            .expect("Couldn't get automerge text object, so not able to modify it");
-        let mut offset = 0isize;
-
+        let text_obj = self.text_obj(file_path)?;
         let Some(Content::String(text)) = self.current_file_content(file_path) else {
             bail!("File {file_path} not initialized before applying delta");
         };
-        // Clone so that `self` is no longer borrowed.
-        let text = text.clone();
-
-        // TODO: Can we avoid/handle this panic, same as the one below?
-        let ed_delta = EditorTextDelta::try_from_delta(delta.clone(), &text)?;
-
-        for op in &ed_delta.0 {
-            // TODO: Can we avoid/handle this panic, e.g. by undoing previous deltas of this set?
-            let (start, length) = op.range.as_relative(&text)?;
-            self.doc
-                .splice_text(
-                    text_obj.clone(),
-                    ((start as isize) + offset) as usize,
-                    length as isize,
-                    &op.replacement,
-                )
-                .expect("Failed to splice Automerge text object");
-            offset -= length as isize;
-            offset += op.replacement.chars().count() as isize;
+        // Validate the entire delta before the first splice. Both the CRDT and
+        // TextDelta count Unicode scalar values, including line separators.
+        let new_text = delta.apply_to(text)?;
+        anyhow::ensure!(
+            self.doc.text(&text_obj)? == *text,
+            "stale text cache for {file_path}"
+        );
+        let mut cursor = 0;
+        for op in &delta.0 {
+            match op {
+                TextOp::Retain(n) => cursor += n,
+                TextOp::Insert(s) => {
+                    self.doc.splice_text(&text_obj, cursor, 0, s)?;
+                    cursor += s.chars().count();
+                }
+                TextOp::Delete(n) => {
+                    self.doc
+                        .splice_text(&text_obj, cursor, (*n).try_into()?, "")?
+                }
+            }
         }
-
-        // Update cached content.
-        let Some(Content::String(old_text)) = self.files.get(file_path) else {
-            bail!("Did not find text content in files cache at file_path");
-        };
-        let new_text = delta.apply_to(old_text)?;
         self.files
             .insert(file_path.clone(), Content::String(new_text));
 
@@ -237,6 +270,9 @@ impl Document {
                 panic!("Failed to get {file_path} text object");
             };
 
+            if current_text == desired_text {
+                return None;
+            }
             let chunks = dissimilar::diff(current_text, desired_text);
             if let [] | [Chunk::Equal(_)] = chunks.as_slice() {
                 return None;
@@ -246,11 +282,6 @@ impl Document {
             info!("Detected change of {file_path}. Updating.");
             debug!("Full delta of this update: {text_delta}");
             self.apply_delta_to_doc(&text_delta, file_path).expect("Failed to apply delta to document while updating text. Probably the delta doesn't fit the document content.");
-
-            self.files.insert(
-                file_path.clone(),
-                Content::String(String::from(desired_text)),
-            );
 
             Some(text_delta)
         } else {
@@ -284,10 +315,6 @@ impl Document {
         match content {
             Content::String(ref text) => {
                 info!("Initializing {file_path} in the Teamtype history.");
-                self.files
-                    .insert(file_path.clone(), Content::String(text.clone()));
-
-                // Now it should definitely work?
                 let file_map = self
                     .top_level_map_obj("files")
                     .expect("Failed to get files Map object");
@@ -473,6 +500,19 @@ mod tests {
         document.apply_delta_to_doc(delta, &file).unwrap();
 
         document.assert_file_content(&file, expected);
+    }
+
+    #[test]
+    fn invalid_trailing_op_does_not_modify_history() {
+        let mut doc = Document::default();
+        let path = RelativePath::new("x");
+        doc.update_text("a🙂\nb", &path);
+        let heads = doc.get_heads();
+        let mut delta = insert(1, "z");
+        delta.delete(10018);
+        assert!(doc.apply_delta_to_doc(&delta, &path).is_err());
+        assert_eq!(heads, doc.get_heads());
+        doc.assert_file_content(&path, "a🙂\nb");
     }
 
     #[test]

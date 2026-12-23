@@ -70,7 +70,7 @@ async fn main() -> Result<()> {
     // will go away but the remote networking connections would stay up! This is a fundamental issue
     // with the daemon module and merits refactoring so the long running socket and network
     // listeners properly listen to the mpsc channel or receive and process a cancellation token.
-    let _handle = match cli.command {
+    let handle = match cli.command {
         Commands::Client => return run_client(directory.clone()).await,
         Commands::Join { .. } => {
             let join_config = parse_join_config(cli.command, directory.clone()).await?;
@@ -83,12 +83,12 @@ async fn main() -> Result<()> {
     }?;
 
     trap_shutdown().await;
-
-    Ok(())
+    handle.document_handle.shutdown().await
 }
 
 async fn run_daemon(app_config: AppConfig, init_doc: bool) -> Result<Daemon> {
-    let persist = !config::has_git_remote(&app_config.base_dir);
+    let persist = env::var("TEAMTYPE_PERSIST").as_deref() == Ok("1")
+        || !config::has_git_remote(&app_config.base_dir);
     if !persist {
         // TODO: drop .teamtype/doc here? Would that be rude?
         info!(

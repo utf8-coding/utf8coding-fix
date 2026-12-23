@@ -21,7 +21,6 @@ use automerge::{
 };
 use futures::SinkExt;
 use rand::Rng;
-use tokio::sync::broadcast::error::RecvError;
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
     time::sleep,
@@ -31,13 +30,14 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::{self, AppConfig};
 use crate::document::{self, Document};
+use crate::durable::{Receipt, Store};
 use crate::editor::{self, EditorId, EditorWriter};
 use crate::editor_connection::EditorConnection;
 use crate::editor_protocol::{
     EditorProtocolMessageError, EditorProtocolMessageFromEditor, EditorProtocolMessageToEditor,
     IncomingMessage, JSONRPCResponse, OutgoingMessage,
 };
-use crate::path::{AbsolutePath, RelativePath};
+use crate::path::{AbsolutePath, FileUri, RelativePath};
 use crate::peer;
 use crate::sandbox;
 use crate::types::{
@@ -60,7 +60,7 @@ pub enum DocMessage {
     ToEditor(EditorId, OutgoingMessage),
     FromWatcher(WatcherEvent),
     RescanFiles,
-    Persist,
+    Shutdown(oneshot::Sender<()>),
     RandomEdit,
     ReceiveSyncMessage {
         message: AutomergeSyncMessage,
@@ -84,7 +84,7 @@ impl fmt::Debug for DocMessage {
             Self::ToEditor(id, m) => format!("ToEditor({id}, {m:?})"),
             Self::FromWatcher(e) => format!("FromWatcher({e:?}"),
             Self::RescanFiles => "RescanFiles".to_string(),
-            Self::Persist => "Persist".to_string(),
+            Self::Shutdown(_) => "Shutdown".to_string(),
             Self::RandomEdit => "RandomEdit".to_string(),
             Self::ReceiveSyncMessage { .. } => "ReceiveSyncMessage".to_string(),
             Self::GenerateSyncMessage { .. } => "GenerateSyncMessage".to_string(),
@@ -115,7 +115,9 @@ pub struct DocumentActor {
     /// The Document is the main I/O managed resource of this actor.
     crdt_doc: Document,
     app_config: AppConfig,
-    save_fully: bool,
+    store: Option<Store>,
+    receipt: Option<Receipt>,
+    empty_save: Option<EditorProtocolMessageToEditor>,
 }
 
 impl DocumentActor {
@@ -130,6 +132,8 @@ impl DocumentActor {
     ) -> Self {
         // If there is a persisted version in base_dir/.teamtype/doc, load it.
         // TODO: Pull out ".teamtype" string into a constant.
+        let store =
+            persist.then(|| Store::open(&app_config.base_dir).expect("recover Teamtype history"));
         let persistence_file = app_config.base_dir.join(".teamtype/doc");
         let persistence_file_exists = sandbox::exists(&app_config.base_dir, &persistence_file)
             .expect("Could not check for the existence of the persistence file");
@@ -140,9 +144,11 @@ impl DocumentActor {
                 "Loading persisted CRDT document from '{}'.",
                 persistence_file.display()
             );
-            let bytes = sandbox::read_file(&app_config.base_dir, &persistence_file)
-                .unwrap_or_else(|_| panic!("Could not read file '{}'", persistence_file.display()));
-            Document::load(&bytes)
+            store
+                .as_ref()
+                .unwrap()
+                .load()
+                .expect("load persisted Teamtype history")
         } else {
             Document::default()
         };
@@ -156,7 +162,9 @@ impl DocumentActor {
             ephemeral_states: HashMap::default(),
             app_config,
             crdt_doc,
-            save_fully: true,
+            store,
+            receipt: None,
+            empty_save: None,
         };
 
         if persistence_file_exists && persist {
@@ -165,7 +173,40 @@ impl DocumentActor {
             s.read_current_content_from_dir(true);
         }
 
+        if let Some(store) = &mut s.store {
+            store
+                .checkpoint(&mut s.crdt_doc)
+                .expect("checkpoint Teamtype history");
+        }
         s
+    }
+
+    // Only the actor can make a change visible. Complete the durable commit
+    // before another message can request sync, or an editor sees a response.
+    fn publish(&mut self, paths: HashSet<RelativePath>) {
+        if let Some(store) = &mut self.store {
+            store
+                .commit(&mut self.crdt_doc, paths, self.receipt.take())
+                .expect("commit Teamtype history");
+        } else {
+            for path in paths {
+                match self.current_file_content(&path) {
+                    Some(document::Content::String(s)) => {
+                        self.ensure_file_has_bytes(&path, s.as_bytes())
+                    }
+                    Some(document::Content::Bytes(b)) => self.ensure_file_has_bytes(&path, b),
+                    None => {
+                        if let Err(e) = sandbox::remove_file(
+                            &self.app_config.base_dir,
+                            &self.absolute_path_for_file_path(&path),
+                        ) {
+                            warn!("Failed to remove file {path}: {e}");
+                        }
+                    }
+                }
+            }
+        }
+        let _ = self.doc_changed_ping_tx.send(());
     }
 
     /// If any editor owns the file, it means that the daemon doesn't have ownership.
@@ -204,28 +245,18 @@ impl DocumentActor {
             }
             DocMessage::FromWatcher(watcher_event) => {
                 self.handle_watcher_event(&watcher_event);
+                self.publish(HashSet::new());
             }
             DocMessage::RescanFiles => {
                 self.read_current_content_from_dir(false);
+                self.publish(HashSet::new());
             }
-            DocMessage::Persist => {
-                let persistence_file = self.app_config.base_dir.join(".teamtype/doc");
-                if self.save_fully {
-                    debug!("Persisting CRDT document fully.");
-                    let bytes = self.crdt_doc.save();
-                    sandbox::write_file(&self.app_config.base_dir, &persistence_file, &bytes)
-                        .unwrap_or_else(|_| {
-                            panic!("Failed to persist to '{}'", persistence_file.display())
-                        });
-                    self.save_fully = false;
-                } else {
-                    debug!("Persisting CRDT document incrementally.");
-                    let bytes = self.crdt_doc.save_incremental();
-                    sandbox::append_file(&self.app_config.base_dir, &persistence_file, &bytes)
-                        .unwrap_or_else(|_| {
-                            panic!("Failed to persist to '{}'", persistence_file.display())
-                        });
+            DocMessage::Shutdown(done) => {
+                self.publish(HashSet::new());
+                if let Some(store) = &mut self.store {
+                    store.checkpoint_if_dirty(&mut self.crdt_doc);
                 }
+                let _ = done.send(());
             }
             DocMessage::ReceiveSyncMessage {
                 message,
@@ -239,24 +270,17 @@ impl DocumentActor {
                 let patch_effects = PatchEffect::from_crdt_patches(&patches);
 
                 let mut file_deltas = vec![];
+                let mut paths = HashSet::new();
 
                 for patch_effect in patch_effects {
                     match patch_effect {
                         PatchEffect::FileChange(file_text_delta) => {
+                            paths.insert(file_text_delta.file_path.clone());
                             file_deltas.push(file_text_delta);
                         }
                         PatchEffect::FileRemoval(file_path) => {
-                            if self.owns(&file_path) {
-                                info!("Removing file {file_path}.");
-
-                                sandbox::remove_file(
-                                    &self.app_config.base_dir,
-                                    &self.absolute_path_for_file_path(&file_path),
-                                )
-                                .unwrap_or_else(|err| {
-                                    warn!("Failed to remove file {file_path}: {err}");
-                                });
-                            } else {
+                            paths.insert(file_path.clone());
+                            if !self.owns(&file_path) {
                                 // At least one editor has the file open. We want to allow it to
                                 // keep editing it. Conceptually, we want to treat the file as
                                 // still there, but send deltas to the editor to make it empty.
@@ -297,14 +321,27 @@ impl DocumentActor {
                                 }
                             }
                         }
-                        PatchEffect::FileBytes(file_path, bytes) => {
-                            self.ensure_file_has_bytes(&file_path, &bytes);
+                        PatchEffect::FileBytes(file_path, _) => {
+                            paths.insert(file_path);
                         }
                         PatchEffect::NoEffect => {}
                     }
                 }
 
-                self.write_files_changed_in_file_deltas(&file_deltas);
+                let unowned = paths.iter().filter(|p| self.owns(p)).cloned().collect();
+                if let Some(store) = &mut self.store {
+                    store
+                        .receive(
+                            &mut self.crdt_doc,
+                            paths,
+                            &heads_before_sync_message,
+                            &unowned,
+                        )
+                        .expect("commit received Teamtype history");
+                    let _ = self.doc_changed_ping_tx.send(());
+                } else {
+                    self.publish(paths);
+                }
 
                 for file_text_delta in &file_deltas {
                     let message = ComponentMessage::Edit {
@@ -404,10 +441,144 @@ impl DocumentActor {
         self.crdt_doc.actor_id() + "-" + editor_id.to_string().as_str()
     }
 
+    // Look up the durable operation before touching connection-local OT counters.
+    // Plain JSON-RPC request numbers are routinely reused after reconnects.
+    async fn editor_request(
+        &mut self,
+        editor_id: EditorId,
+        payload: &EditorProtocolMessageFromEditor,
+    ) -> Result<(String, Vec<EditorProtocolMessageToEditor>), EditorProtocolMessageError> {
+        use EditorProtocolMessageFromEditor::{Edit, ReplaceOnce};
+        let invalid = |s: &str| EditorProtocolMessageError {
+            code: -32602,
+            message: s.to_owned(),
+            data: None,
+        };
+        let key = match payload {
+            Edit {
+                operation_id: Some(_),
+                base_hash: None,
+                ..
+            } if self.store.is_some() => return Err(invalid("Keyed edits require baseHash")),
+            Edit {
+                operation_id: Some(key),
+                ..
+            } if self.store.is_some() => Some(key),
+            ReplaceOnce {
+                operation_id: key, ..
+            } => Some(key),
+            _ => None,
+        };
+        let receipt = if let Some(key) = key {
+            if key.is_empty() || key.len() > 128 {
+                return Err(invalid("Invalid operation ID"));
+            }
+            let store = self
+                .store
+                .as_ref()
+                .ok_or_else(|| invalid("Persistence disabled"))?;
+            let receipt = Receipt::new(
+                key,
+                &serde_json::to_vec(payload).expect("serialize request"),
+            );
+            if store
+                .accepted(&receipt)
+                .map_err(|e| invalid(&e.to_string()))?
+            {
+                return Ok(("already_applied".into(), Vec::new()));
+            }
+            Some(receipt)
+        } else {
+            None
+        };
+        if let ReplaceOnce {
+            uri,
+            old_text,
+            new_text,
+            ..
+        } = payload
+        {
+            let absolute = FileUri::try_from(uri.clone())
+                .map_err(|_| invalid("Invalid URI"))?
+                .to_absolute_path();
+            let path = RelativePath::try_from_absolute(&self.app_config.base_dir, &absolute)
+                .map_err(|_| invalid("Invalid path"))?;
+            // A keyed command does not acquire editor ownership. In particular,
+            // replaying a committed request must not cause an open/close write.
+            if !absolute.is_file() || sandbox::ignored(&self.app_config, &absolute).unwrap_or(true)
+            {
+                return Err(invalid("File missing or ignored"));
+            }
+            if self.owns(&path) {
+                // A local save may still be waiting in the watcher's debounce queue.
+                let data = sandbox::read_file(&self.app_config.base_dir, &absolute)
+                    .map_err(|_| invalid("Cannot read file"))?;
+                let text = String::from_utf8(data).map_err(|_| invalid("unsupported_text"))?;
+                self.crdt_doc.update_text(&text, &path);
+                self.publish(HashSet::new());
+            }
+            let Some(document::Content::String(text)) = self.current_file_content(&path) else {
+                return Err(invalid("Invalid text file"));
+            };
+            if old_text.is_empty() {
+                return Err(invalid("invalid_text"));
+            }
+            let start = text
+                .find(old_text)
+                .ok_or_else(|| invalid("text_not_found"))?;
+            let first = text[start..].chars().next().unwrap().len_utf8();
+            if text[start + first..].contains(old_text) {
+                return Err(invalid("ambiguous_match"));
+            }
+            if text.len() - old_text.len() + new_text.len() > 2 * 1024 * 1024 {
+                return Err(invalid("unsupported_text"));
+            }
+            if old_text == new_text {
+                self.receipt = receipt;
+                self.publish(HashSet::new());
+                return Ok(("unchanged".into(), Vec::new()));
+            }
+            let mut delta = TextDelta::default();
+            delta.retain(text[..start].chars().count());
+            delta.delete(old_text.chars().count());
+            delta.insert(new_text);
+            self.receipt = receipt;
+            // This is a command against the actor's current document. Notify the
+            // requester too so its open buffer gets the normal OT update.
+            self.process_component_message(
+                None,
+                &ComponentMessage::Edit {
+                    file_path: path,
+                    delta,
+                },
+            )
+            .await;
+            return Ok(("success".into(), Vec::new()));
+        }
+        self.receipt = receipt;
+        if let Edit {
+            uri,
+            operation_id: Some(operation_id),
+            save_empty: true,
+            ..
+        } = payload
+            && self.receipt.is_some()
+        {
+            self.empty_save = Some(EditorProtocolMessageToEditor::SaveEmpty {
+                uri: uri.clone(),
+                operation_id: operation_id.clone(),
+            });
+        }
+        let result = self.react_to_message_from_editor(editor_id, payload).await;
+        self.receipt = None;
+        self.empty_save = None;
+        result.map(|messages| ("success".into(), messages))
+    }
+
     async fn handle_message_from_editor(&mut self, editor_id: EditorId, message: IncomingMessage) {
         match message {
             IncomingMessage::Request { id, payload } => {
-                let result = self.react_to_message_from_editor(editor_id, &payload).await;
+                let result = self.editor_request(editor_id, &payload).await;
                 match result {
                     Err(error) => {
                         error!("Error for JSON-RPC request: {:?}", error);
@@ -420,12 +591,12 @@ impl DocumentActor {
                         )
                         .await;
                     }
-                    Ok(messages) => {
+                    Ok((result, messages)) => {
                         self.send_to_editor_client(
                             &editor_id,
                             OutgoingMessage::Response(JSONRPCResponse::RequestSuccess {
                                 id,
-                                result: "success".into(),
+                                result,
                             }),
                         )
                         .await;
@@ -440,7 +611,7 @@ impl DocumentActor {
                 }
             }
             IncomingMessage::Notification { payload } => {
-                let _ = self.react_to_message_from_editor(editor_id, &payload).await;
+                let _ = self.editor_request(editor_id, &payload).await;
             }
         }
     }
@@ -452,11 +623,14 @@ impl DocumentActor {
 
         if self.owns(&relative_file_path) {
             match watcher_event.event_type {
+                WatcherEventType::Rescan => {} // The debounced scan follows every event.
                 WatcherEventType::Created | WatcherEventType::Changed => {
                     self.file_created_or_changed(&relative_file_path);
                 }
                 WatcherEventType::Removed => {
-                    self.file_removed(&relative_file_path);
+                    if !watcher_event.file_path.exists() {
+                        self.file_removed(&relative_file_path);
+                    }
                 }
             }
         }
@@ -464,7 +638,6 @@ impl DocumentActor {
 
     fn file_removed(&mut self, relative_file_path: &RelativePath) {
         self.remove_file(relative_file_path);
-        let _ = self.doc_changed_ping_tx.send(());
     }
 
     // We react to file creations and changes in the same way because macOS sometimes
@@ -482,15 +655,8 @@ impl DocumentActor {
                 return;
             }
         };
-        if let Ok(new_content) = String::from_utf8(new_content.clone()) {
-            self.crdt_doc.update_text(&new_content, relative_file_path);
-            // TODO: Once we get back to processing file changes while editors have it
-            // open, send the delta returned by update_text to editors.
-        } else {
-            self.crdt_doc
-                .set_file(document::Content::Bytes(new_content), relative_file_path);
-        }
-        let _ = self.doc_changed_ping_tx.send(());
+        self.crdt_doc
+            .import_disk(relative_file_path, Some(new_content));
     }
 
     #[must_use]
@@ -499,11 +665,8 @@ impl DocumentActor {
         message: AutomergeSyncMessage,
         peer_state: &mut SyncState,
     ) -> Vec<Patch> {
-        let patches = self
-            .crdt_doc
-            .receive_sync_message_log_patches(message, peer_state);
-        let _ = self.doc_changed_ping_tx.send(());
-        patches
+        self.crdt_doc
+            .receive_sync_message_log_patches(message, peer_state)
     }
 
     #[must_use]
@@ -543,39 +706,14 @@ impl DocumentActor {
     }
 
     async fn send_to_editor_client(&mut self, editor_id: &EditorId, message: OutgoingMessage) {
-        let connection = self
-            .editor_connections
-            .get_mut(editor_id)
-            .expect("Could not get editor handle");
+        let Some(connection) = self.editor_connections.get_mut(editor_id) else {
+            return;
+        };
 
         connection.1.send(message).await.unwrap_or_else(|err| {
             error!("Failed to send message to editor: {err} Removing editor.");
             self.editor_connections.remove(editor_id);
         });
-    }
-
-    fn write_files_changed_in_file_deltas(&self, file_deltas: &[FileTextDelta]) {
-        // Collect file paths into a set, so we don't write files multiple times on complex
-        // patches.
-        let mut file_paths = HashSet::new();
-        for FileTextDelta { file_path, .. } in file_deltas {
-            file_paths.insert(file_path);
-        }
-
-        for file_path in file_paths {
-            self.write_file(file_path);
-        }
-    }
-
-    fn write_file(&self, file_path: &RelativePath) {
-        if let Some(document::Content::String(text)) = self.current_file_content(file_path) {
-            let bytes = text.as_bytes();
-            self.ensure_file_has_bytes(file_path, bytes);
-        } else {
-            warn!(
-                "Failed to get content of file '{file_path}' when writing to disk. Key should have existed?"
-            );
-        }
     }
 
     fn ensure_file_has_bytes(&self, file_path: &RelativePath, bytes: &[u8]) {
@@ -617,18 +755,14 @@ impl DocumentActor {
                         RelativePath::try_from_path(&self.app_config.base_dir, &file_path)
                             .expect("Walked file path should be within base directory");
                     if self.owns(&relative_file_path) {
-                        if let Ok(text) = String::from_utf8(bytes.clone()) {
-                            if init {
-                                self.crdt_doc.set_file(
-                                    document::Content::String(text.clone()),
-                                    &relative_file_path,
-                                );
-                            } else {
-                                self.crdt_doc.update_text(&text, &relative_file_path);
-                            }
+                        if init {
+                            let content = match String::from_utf8(bytes) {
+                                Ok(text) => document::Content::String(text),
+                                Err(err) => document::Content::Bytes(err.into_bytes()),
+                            };
+                            self.crdt_doc.set_file(content, &relative_file_path);
                         } else {
-                            self.crdt_doc
-                                .set_file(document::Content::Bytes(bytes), &relative_file_path);
+                            self.crdt_doc.import_disk(&relative_file_path, Some(bytes));
                         }
                     }
                 }
@@ -652,7 +786,6 @@ impl DocumentActor {
                 self.remove_file(&relative_file_path);
             }
         }
-        let _ = self.doc_changed_ping_tx.send(());
     }
 
     fn current_file_content(&self, file_path: &RelativePath) -> Option<&document::Content> {
@@ -707,17 +840,48 @@ impl DocumentActor {
                     // The file doesn't exist yet - create it in the Automerge document.
                     self.crdt_doc
                         .set_file(document::Content::String(content.clone()), file_path);
-                    let _ = self.doc_changed_ping_tx.send(());
-                    self.write_file(file_path);
+                    self.publish(HashSet::from([file_path.clone()]));
                 }
             }
             ComponentMessage::Close { file_path } => {
-                self.write_file(file_path);
+                if self.crdt_doc.file_exists(file_path) {
+                    self.publish(HashSet::from([file_path.clone()]));
+                }
             }
             ComponentMessage::Edit { file_path, delta } => {
                 self.crdt_doc.apply_delta_to_doc(delta, file_path).expect("Failed to apply delta to document while handling edit ComponentMessage. Probably the delta doesn't fit the document content.");
-                let _ = self.doc_changed_ping_tx.send(());
-                self.write_file(file_path);
+                if let (Some(id), Some(notification)) = (from_editor, self.empty_save.take())
+                    && matches!(self.current_file_content(file_path),Some(document::Content::String(text)) if text.is_empty())
+                {
+                    // VS Code rejects a save when the daemon has already replaced
+                    // the file with an empty one. Let the originating editor save
+                    // after journal sync, then finish the projection if necessary.
+                    let path = self.absolute_path_for_file_path(file_path);
+                    let tx = self
+                        .store
+                        .as_ref()
+                        .unwrap()
+                        .stage_empty(
+                            &mut self.crdt_doc,
+                            file_path.clone(),
+                            self.receipt.take().unwrap(),
+                        )
+                        .expect("journal empty file");
+                    self.send_to_editor_client(&id, OutgoingMessage::Notification(notification))
+                        .await;
+                    let deadline = Instant::now() + Duration::from_millis(200);
+                    while path.metadata().is_ok_and(|m| m.len() != 0) && Instant::now() < deadline {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                    self.store
+                        .as_mut()
+                        .unwrap()
+                        .complete(tx)
+                        .expect("complete empty file");
+                    let _ = self.doc_changed_ping_tx.send(());
+                } else {
+                    self.publish(HashSet::from([file_path.clone()]));
+                }
             }
             ComponentMessage::Cursor {
                 cursor_id,
@@ -772,11 +936,9 @@ impl DocumentActor {
         messages: Vec<ComponentMessage>,
     ) -> Vec<EditorProtocolMessageToEditor> {
         let mut all_responses = vec![];
-        let connection = &mut self
-            .editor_connections
-            .get_mut(&editor_id)
-            .expect("Could not get editor connection")
-            .0;
+        let Some((connection, _)) = self.editor_connections.get_mut(&editor_id) else {
+            return all_responses;
+        };
 
         for message in messages {
             let mut responses = connection.message_from_inside(&message);
@@ -845,8 +1007,31 @@ impl DocumentActor {
     }
 
     async fn run(&mut self) {
-        while let Some(message) = self.doc_message_rx.recv().await {
+        loop {
+            // Only compact between actor messages, after the journal has been
+            // cleared. No timer is needed for an idle, clean project.
+            let next = if let Some(store) = &mut self.store
+                && let Some(deadline) = store.deadline()
+            {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => {
+                        store.checkpoint_if_dirty(&mut self.crdt_doc);
+                        continue;
+                    }
+                    message = self.doc_message_rx.recv()=>message,
+                }
+            } else {
+                self.doc_message_rx.recv().await
+            };
+            let Some(message) = next else {
+                break;
+            };
+            let stopping = matches!(message, DocMessage::Shutdown(_));
             self.handle_message(message).await;
+            if stopping {
+                break;
+            }
         }
         debug!("Channel towards document handle has been closed (probably shutting down).");
     }
@@ -902,10 +1087,13 @@ impl DocumentActorHandle {
 
     /// The TCP and socket connections will send messages through this when they receive something.
     pub async fn send_message(&self, message: DocMessage) {
-        self.doc_message_tx
-            .send(message)
-            .await
-            .expect("DocumentActor task has been killed");
+        let _ = self.doc_message_tx.send(message).await;
+    }
+
+    pub async fn shutdown(&self) -> Result<()> {
+        let (reply, done) = oneshot::channel();
+        self.send_message(DocMessage::Shutdown(reply)).await;
+        done.await.context("document actor stopped before flush")
     }
 
     #[must_use]
@@ -960,6 +1148,7 @@ impl Daemon {
         prompt_bool: &(dyn Fn(&str) -> Result<bool> + Send + Sync),
     ) -> Result<Self> {
         let is_host = app_config.is_host();
+        let rescan = persist && (is_host || app_config.base_dir.join(".teamtype/doc").is_file());
 
         let document_handle = DocumentActorHandle::new(&app_config, init, is_host, persist);
 
@@ -974,9 +1163,8 @@ impl Daemon {
         // Start file watcher.
         spawn_file_watcher(&app_config, document_handle.clone());
 
-        if persist {
-            // Start persister.
-            spawn_persister(document_handle.clone());
+        if rescan {
+            document_handle.send_message(DocMessage::RescanFiles).await;
         }
 
         // Start connection manager.
@@ -1060,36 +1248,6 @@ fn spawn_file_watcher(app_config: &AppConfig, document_handle: DocumentActorHand
                     rescan_required = false;
                 }
             }
-        }
-    });
-}
-
-fn spawn_persister(document_handle: DocumentActorHandle) {
-    tokio::spawn(async move {
-        let mut doc_changed_ping_rx = document_handle.subscribe_document_changes();
-
-        document_handle.send_message(DocMessage::Persist).await;
-
-        loop {
-            match doc_changed_ping_rx.recv().await {
-                Ok(()) => {
-                    // The document has changed.
-                }
-                Err(RecvError::Closed) => {
-                    panic!("Doc changed channel has been closed");
-                }
-                Err(RecvError::Lagged(_)) => {
-                    // This is fine, the messages in this channel are just pings.
-                    // It's fine if we miss some.
-                    debug!("Doc changed ping channel lagged (this is probably fine).");
-                }
-            }
-
-            document_handle.send_message(DocMessage::Persist).await;
-
-            // Alternatively to sleeping, we could use a "back channel" in the Persist
-            // message, so that the daemon tells us when it's done persisting.
-            sleep(Duration::from_secs(1)).await;
         }
     });
 }

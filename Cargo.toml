@@ -11,14 +11,14 @@ resolver = "3"
 members = ["crates/teamtype", "crates/e2e-tests"]
 
 [workspace.package]
-version = "0.9.3"
+version = "0.1.2-beta"
 authors = [
     "Moritz Neeb <nt4u@kpvn.de>",
     "blinry <mail@blinry.org>",
     "Caleb Maclennan <caleb@alerque.com>",
 ]
 homepage = "https://teamtype.github.io/teamtype/"
-repository = "https://github.com/teamtype/teamtype"
+repository = "https://github.com/utf8-coding/teamtype"
 license = "AGPL-3.0-or-later"
 edition = "2024"
 rust-version = "1.89.0"
