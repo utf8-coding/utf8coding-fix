@@ -50,6 +50,18 @@ impl EditorConnection {
         self.ot_servers.contains_key(file_path)
     }
 
+    pub fn open_files(&self) -> impl Iterator<Item = &RelativePath> {
+        self.ot_servers.keys()
+    }
+
+    pub fn correction(&self, path: &RelativePath, text: &str) -> Option<ComponentMessage> {
+        let before = self.ot_servers.get(path)?.current_content();
+        (before != text).then(|| ComponentMessage::Edit {
+            file_path: path.clone(),
+            delta: dissimilar::diff(before, text).into(),
+        })
+    }
+
     fn editor_uri(&self, file_path: &RelativePath) -> String {
         self.open_uris.get(file_path).cloned().unwrap_or_else(|| {
             AbsolutePath::from_parts(&self.app_config.base_dir, file_path)
@@ -147,6 +159,15 @@ impl EditorConnection {
                     });
                 }
 
+                let bytes = sandbox::read_file(&self.app_config.base_dir, &absolute_path)
+                    .map_err(anyhow_err_to_protocol_err)?;
+                if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+                    return Err(EditorProtocolMessageError {
+                        code: -32602,
+                        message: "Cannot open binary data as text".into(),
+                        data: None,
+                    });
+                }
                 let ot_server = OTServer::new(content.clone());
                 self.open_uris.insert(relative_path.clone(), uri.clone());
                 self.ot_servers.insert(relative_path.clone(), ot_server);
@@ -167,7 +188,13 @@ impl EditorConnection {
                         .map_err(anyhow_err_to_protocol_err)?;
 
                 debug!("Got a 'close' message for {relative_path}");
-                self.ot_servers.remove(&relative_path);
+                if self.ot_servers.remove(&relative_path).is_none() {
+                    return Err(EditorProtocolMessageError {
+                        code: -1,
+                        message: "File not open".into(),
+                        data: None,
+                    });
+                }
                 self.open_uris.remove(&relative_path);
 
                 Ok((
@@ -232,6 +259,9 @@ impl EditorConnection {
 
                 let messages_to_editor = rev_deltas_for_editor
                     .into_iter()
+                    // An editor can reject an empty save notification. Never
+                    // keep retrying an operation that changes no characters.
+                    .filter(|item| !delta.0.is_empty() || !item.delta.0.is_empty())
                     .map(|rev_delta_for_editor| EditorProtocolMessageToEditor::Edit {
                         uri: uri.to_string(),
                         delta: rev_delta_for_editor.delta,

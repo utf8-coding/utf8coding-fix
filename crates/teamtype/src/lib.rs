@@ -10,6 +10,8 @@ pub mod config;
 pub mod daemon;
 pub mod document;
 mod durable;
+#[doc(hidden)]
+pub use durable::editor_observer_entry;
 pub mod editor;
 pub mod editor_connection;
 pub mod editor_protocol;

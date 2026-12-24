@@ -109,6 +109,34 @@ impl Document {
         Ok(())
     }
 
+    pub(crate) fn merge_editor_save(
+        &mut self,
+        path: &RelativePath,
+        data: Vec<u8>,
+        base: &[ChangeHash],
+    ) -> Result<()> {
+        // Isolate only the transaction. Forking a large document at historical
+        // heads would reconstruct the whole history in another Automerge instance.
+        let before = self.file_content_at(path, base)?;
+        self.doc.isolate(base);
+        self.files.insert(path.clone(), Content::String(before));
+        self.import_disk(path, Some(data));
+        self.doc.integrate();
+        self.files.clear();
+        self.update_files();
+        Ok(())
+    }
+
+    // The redo log already contains these exact changes. Keep the live actor
+    // and its counters when a concurrent disk write was merged during install.
+    pub(crate) fn installed_changes(&mut self, changes: &[u8]) -> Result<()> {
+        crate::history::replay(&mut self.doc, changes)?;
+        let _ = self.doc.save_incremental();
+        self.files.clear();
+        self.update_files();
+        Ok(())
+    }
+
     pub(crate) fn import_disk(&mut self, path: &RelativePath, data: Option<Vec<u8>>) {
         match data {
             None => self.remove_file(path),

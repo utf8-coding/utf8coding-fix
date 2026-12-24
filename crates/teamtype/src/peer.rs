@@ -10,15 +10,17 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::bail;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures::StreamExt;
+use iroh::discovery::Discovery;
 use iroh::discovery::dns::DnsDiscovery;
-use iroh::discovery::pkarr::PkarrPublisher;
+use iroh::discovery::pkarr::{PkarrPublisher, PkarrResolver};
 use iroh::endpoint::{Connection as IrohEndpointConnection, RecvStream, RelayMode, SendStream};
 use iroh::{Endpoint, NodeAddr, PublicKey, RelayMap, RelayUrl, SecretKey};
 use postcard::{from_bytes, to_allocvec};
@@ -29,12 +31,31 @@ use tracing::{debug, info, warn};
 use url::Url;
 
 use self::sync::{Connection, PeerMessage, SyncActor};
-use crate::config::AppConfig;
+use crate::config::{self, AppConfig};
 use crate::daemon::DocumentActorHandle;
+use crate::durable::atomic_write;
 
 mod sync;
 
 const ALPN: &[u8] = b"/teamtype/0";
+const ROUTE: &str = ".teamtype/peer-route-v1";
+const PORTS: &str = ".teamtype/udp-ports-v1";
+
+fn cached<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let metadata = path.symlink_metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > 65536 {
+        return None;
+    }
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn save_hint(path: &Path, value: &impl serde::Serialize) {
+    if let Ok(data) = serde_json::to_vec(value)
+        && let Err(error) = atomic_write(path, &data)
+    {
+        debug!("Could not persist connection hint: {error}");
+    }
+}
 
 struct SecretAddress {
     node_addr: NodeAddr,
@@ -80,6 +101,18 @@ impl ConnectionManager {
 
         let (endpoint, my_passphrase) = Self::build_endpoint(app_config, base_dir).await?;
 
+        // Older peers resolve only DNS and exit on the first failed lookup.
+        // Report publication separately so local editors and LAN peers can
+        // start immediately even when the public discovery service is down.
+        if app_config.is_host() && app_config.emit_secret_address {
+            let dns = app_config
+                .iroh_dns_domain
+                .clone()
+                .map_or_else(DnsDiscovery::n0_dns, DnsDiscovery::new);
+            info!("Checking share address via DNS.");
+            tokio::spawn(Self::check_publication(endpoint.clone(), dns));
+        }
+
         let secret_address = format!("{}#{}", endpoint.node_id(), my_passphrase);
 
         let mut actor = EndpointActor::new(
@@ -88,6 +121,7 @@ impl ConnectionManager {
             message_tx.clone(),
             document_handle,
             my_passphrase,
+            base_dir.join(ROUTE),
         );
 
         tokio::spawn(async move { actor.run().await });
@@ -101,6 +135,40 @@ impl ConnectionManager {
     #[must_use]
     pub fn secret_address(&self) -> &str {
         &self.secret_address
+    }
+
+    async fn check_publication(endpoint: Endpoint, dns: DnsDiscovery) {
+        let check = async {
+            // Allow the publisher to submit the initial record before a
+            // lookup can populate the resolver's negative cache.
+            sleep(Duration::from_secs(2)).await;
+            loop {
+                let Some(mut results) = dns.resolve(endpoint.clone(), endpoint.node_id()) else {
+                    return false;
+                };
+                if let Some(Ok(item)) = results.next().await
+                    && let Ok(local) = endpoint.node_addr().await
+                {
+                    let published = item.into_node_addr();
+                    if (local.relay_url.is_some() && published.relay_url == local.relay_url)
+                        || !published
+                            .direct_addresses
+                            .is_disjoint(&local.direct_addresses)
+                    {
+                        return true;
+                    }
+                }
+                sleep(Duration::from_secs(2)).await;
+            }
+        };
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(14), check).await,
+            Ok(true)
+        ) {
+            info!("Share address confirmed via DNS.");
+        } else {
+            info!("Share address unconfirmed via DNS. Older clients may need to retry.");
+        }
     }
 
     pub async fn connect(&self, secret_address: String) -> Result<()> {
@@ -120,15 +188,53 @@ impl ConnectionManager {
         Ok(())
     }
 
+    // A previously joined project has a local history. Reconnect in the
+    // background so discovery outages cannot shut down offline editing.
+    pub(crate) async fn resume(&self, address: &str) -> Result<()> {
+        self.message_tx
+            .send(EndpointMessage::Connect {
+                secret_address: SecretAddress::from_str(address)?,
+                response_tx: None,
+                previous_attempts: 0,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("Peer task stopped"))
+    }
+
     async fn build_endpoint(
         app_config: &AppConfig,
         base_dir: &Path,
     ) -> Result<(Endpoint, SecretKey)> {
         let (secret_key, my_passphrase) = Self::get_keypair(base_dir);
+        let local_id = secret_key.public();
 
         let mut builder = Endpoint::builder()
             .secret_key(secret_key)
             .alpns(vec![ALPN.to_vec()]);
+
+        // Reuse the port that other nodes learned. Iroh falls back to a free
+        // port if it has since been taken by another application.
+        if let Some((id, v4, v6)) = cached::<(PublicKey, u16, u16)>(&base_dir.join(PORTS))
+            && id == local_id
+        {
+            builder = builder
+                .bind_addr_v4(std::net::SocketAddrV4::new(
+                    std::net::Ipv4Addr::UNSPECIFIED,
+                    v4,
+                ))
+                .bind_addr_v6(std::net::SocketAddrV6::new(
+                    std::net::Ipv6Addr::UNSPECIFIED,
+                    v6,
+                    0,
+                    0,
+                ));
+        }
+        if let Some(config::Peer::SecretAddress(ref address)) = app_config.peer
+            && let Some(route) = cached::<NodeAddr>(&base_dir.join(ROUTE))
+            && route.node_id == SecretAddress::from_str(address)?.node_addr.node_id
+        {
+            builder = builder.known_nodes(vec![route]);
+        }
 
         if let Some(iroh_relay) = &app_config.iroh_relay {
             let relay_url = RelayUrl::from_str(iroh_relay)?;
@@ -146,18 +252,32 @@ impl ConnectionManager {
 
         if let Some(iroh_pkarr_relay) = &app_config.iroh_pkarr_relay {
             let iroh_pkarr_relay_url = Url::parse(iroh_pkarr_relay)?;
-            builder = builder.add_discovery(|secret_key| {
-                Some(PkarrPublisher::new(
-                    secret_key.clone(),
-                    iroh_pkarr_relay_url,
-                ))
-            });
+            let resolver = PkarrResolver::new(iroh_pkarr_relay_url.clone());
+            builder = builder
+                .add_discovery(move |_| Some(resolver))
+                .add_discovery(|secret_key| {
+                    Some(PkarrPublisher::new(
+                        secret_key.clone(),
+                        iroh_pkarr_relay_url,
+                    ))
+                });
         } else {
             builder = builder
                 .add_discovery(|secret_key| Some(PkarrPublisher::n0_dns(secret_key.clone())));
+            if app_config.iroh_dns_domain.is_none() {
+                builder = builder.add_discovery(|_| Some(PkarrResolver::n0_dns()));
+                if std::env::var("TEAMTYPE_LOCAL_DISCOVERY").as_deref() != Ok("0") {
+                    builder = builder.discovery_local_network();
+                }
+            }
         }
 
         let endpoint = builder.bind().await?;
+        let (v4, v6) = endpoint.bound_sockets();
+        save_hint(
+            &base_dir.join(PORTS),
+            &(local_id, v4.port(), v6.map_or(0, |a| a.port())),
+        );
 
         Ok((endpoint, my_passphrase))
     }
@@ -240,6 +360,7 @@ struct EndpointActor {
     message_tx: mpsc::Sender<EndpointMessage>,
     document_handle: DocumentActorHandle,
     my_passphrase: SecretKey,
+    route: PathBuf,
 }
 
 impl EndpointActor {
@@ -249,6 +370,7 @@ impl EndpointActor {
         message_tx: mpsc::Sender<EndpointMessage>,
         document_handle: DocumentActorHandle,
         my_passphrase: SecretKey,
+        route: PathBuf,
     ) -> Self {
         Self {
             endpoint,
@@ -256,6 +378,7 @@ impl EndpointActor {
             message_tx,
             document_handle,
             my_passphrase,
+            route,
         }
     }
 
@@ -267,23 +390,56 @@ impl EndpointActor {
                 previous_attempts,
             } => {
                 let node_addr = secret_address.node_addr.clone();
-                let connect_result = self.endpoint.connect(node_addr, ALPN).await;
+                let connect_result = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    self.endpoint.connect(node_addr, ALPN),
+                )
+                .await
+                .context("Peer connection attempt timed out")
+                .and_then(|r| r);
                 let conn = match connect_result {
                     Ok(conn) => conn,
                     Err(err) => {
-                        if let Some(response_tx) = response_tx {
-                            response_tx
-                                .send(Err(err))
-                                .expect("Connect receiver dropped");
+                        let sender = self.message_tx.clone();
+                        if let Some(reply) = response_tx {
+                            // A new share can be listening before the discovery
+                            // service has published its address. Returning the first
+                            // error would shut down the join process and its retry task.
+                            if previous_attempts >= 3 || reply.is_closed() {
+                                let _ = reply.send(Err(err));
+                            } else {
+                                let delay = Duration::from_secs(2 << previous_attempts);
+                                warn!("Initial peer connection failed. Retrying in {delay:?}.");
+                                tokio::spawn(async move {
+                                    sleep(delay).await;
+                                    if !reply.is_closed() {
+                                        let _ = sender
+                                            .send(EndpointMessage::Connect {
+                                                secret_address,
+                                                response_tx: Some(reply),
+                                                previous_attempts: previous_attempts + 1,
+                                            })
+                                            .await;
+                                    }
+                                });
+                            }
+                        } else {
+                            tokio::spawn(Self::reconnect(
+                                sender,
+                                secret_address,
+                                previous_attempts,
+                            ));
                         }
-                        Self::reconnect(self.message_tx.clone(), secret_address, previous_attempts)
-                            .await
-                            .expect("Failed to initiate reconnection");
-                        // Not really Ok, but Ok enough.
                         return Ok(());
                     }
                 };
 
+                if let Some(info) = self.endpoint.remote_info(secret_address.node_addr.node_id) {
+                    let addr = NodeAddr::from(info);
+                    if !addr.is_empty() {
+                        save_hint(&self.route, &addr);
+                    }
+                }
                 info!(
                     "Connected to peer: {}",
                     conn.remote_node_id()
@@ -291,7 +447,7 @@ impl EndpointActor {
                 );
 
                 if let Some(response_tx) = response_tx {
-                    response_tx.send(Ok(())).expect("Connect receiver dropped");
+                    let _ = response_tx.send(Ok(()));
                 }
 
                 let document_handle_clone = self.document_handle.clone();
