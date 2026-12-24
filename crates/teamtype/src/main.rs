@@ -43,8 +43,15 @@ fn has_teamtype_directory(dir: &Path) -> bool {
     sandbox::exists(dir, &teamtype_dir).expect("Failed to check") && teamtype_dir.is_dir()
 }
 
+fn main() -> Result<()> {
+    if teamtype::editor_observer_entry()? {
+        return Ok(());
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let default_panic = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
         default_panic(info);

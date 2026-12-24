@@ -118,6 +118,7 @@ pub struct DocumentActor {
     store: Option<Store>,
     receipt: Option<Receipt>,
     empty_save: Option<EditorProtocolMessageToEditor>,
+    disconnected: Vec<EditorId>,
 }
 
 impl DocumentActor {
@@ -165,8 +166,12 @@ impl DocumentActor {
             store,
             receipt: None,
             empty_save: None,
+            disconnected: Vec::new(),
         };
 
+        if load_crdt_doc {
+            s.finish_editors();
+        }
         if persistence_file_exists && persist {
             s.read_current_content_from_dir(init);
         } else if is_host {
@@ -207,6 +212,42 @@ impl DocumentActor {
             }
         }
         let _ = self.doc_changed_ping_tx.send(());
+    }
+
+    fn finish_editors(&mut self) {
+        if let Some(store) = &mut self.store {
+            for path in store.editor_paths() {
+                store
+                    .finish_editor(&mut self.crdt_doc, &path)
+                    .expect("recover editor save");
+            }
+        }
+    }
+
+    fn release_file(&mut self, path: &RelativePath) {
+        if !self.owns(path) {
+            return;
+        }
+        if let Some(store) = &mut self.store {
+            store
+                .finish_editor(&mut self.crdt_doc, path)
+                .expect("finish editor save");
+        }
+        let absolute = self.absolute_path_for_file_path(path);
+        if absolute.is_file() {
+            self.file_created_or_changed(path);
+        } else if absolute.try_exists().is_ok_and(|exists| !exists) {
+            self.file_removed(path);
+        }
+        self.publish(HashSet::new());
+    }
+
+    fn disconnect(&mut self, id: EditorId) {
+        if let Some((connection, _)) = self.editor_connections.remove(&id) {
+            for path in connection.open_files() {
+                self.release_file(path);
+            }
+        }
     }
 
     /// If any editor owns the file, it means that the daemon doesn't have ownership.
@@ -252,6 +293,7 @@ impl DocumentActor {
                 self.publish(HashSet::new());
             }
             DocMessage::Shutdown(done) => {
+                self.finish_editors();
                 self.publish(HashSet::new());
                 if let Some(store) = &mut self.store {
                     store.checkpoint_if_dirty(&mut self.crdt_doc);
@@ -387,7 +429,7 @@ impl DocumentActor {
                 }
             }
             DocMessage::CloseEditorConnection(editor_id) => {
-                self.editor_connections.remove(&editor_id);
+                self.disconnect(editor_id);
 
                 let cursor_id = self.cursor_id(editor_id);
                 debug!("Deleting cursor {cursor_id}.");
@@ -412,12 +454,28 @@ impl DocumentActor {
     ) -> Result<Vec<EditorProtocolMessageToEditor>, EditorProtocolMessageError> {
         // First, convert the editor message into a component message (+ transformed edits from the
         // OT server).
+        let mut first_open = false;
+        if let EditorProtocolMessageFromEditor::Open { uri, .. } = message
+            && let Ok(uri) = FileUri::try_from(uri.clone())
+        {
+            let absolute = uri.to_absolute_path();
+            if let Ok(path) = RelativePath::try_from_absolute(&self.app_config.base_dir, &absolute)
+            {
+                first_open = self.owns(&path) && absolute.is_file();
+            }
+        }
         let (inside_message, mut messages_to_editor) = self
             .editor_connections
             .get_mut(&editor_id)
             .expect("Could not get editor connection")
             .0
             .message_from_editor(message)?;
+
+        if first_open && let ComponentMessage::Open { file_path, .. } = &inside_message {
+            // A save just before open may still be queued in the watcher.
+            self.file_created_or_changed(file_path);
+            self.publish(HashSet::new());
+        }
 
         // Then, forward them to the "core", and get back component messages that should be
         // returned to the editor (because, for example, it opened a file with a not up-to-date
@@ -538,10 +596,25 @@ impl DocumentActor {
                 self.publish(HashSet::new());
                 return Ok(("unchanged".into(), Vec::new()));
             }
+            // Keep the original character IDs around the changed range. Replacing
+            // the entire anchor moves concurrent edits at its start or end.
+            let prefix = old_text
+                .chars()
+                .zip(new_text.chars())
+                .take_while(|(a, b)| a == b)
+                .map(|(c, _)| c.len_utf8())
+                .sum::<usize>();
+            let suffix = old_text[prefix..]
+                .chars()
+                .rev()
+                .zip(new_text[prefix..].chars().rev())
+                .take_while(|(a, b)| a == b)
+                .map(|(c, _)| c.len_utf8())
+                .sum::<usize>();
             let mut delta = TextDelta::default();
-            delta.retain(text[..start].chars().count());
-            delta.delete(old_text.chars().count());
-            delta.insert(new_text);
+            delta.retain(text[..start + prefix].chars().count());
+            delta.delete(old_text[prefix..old_text.len() - suffix].chars().count());
+            delta.insert(&new_text[prefix..new_text.len() - suffix]);
             self.receipt = receipt;
             // This is a command against the actor's current document. Notify the
             // requester too so its open buffer gets the normal OT update.
@@ -617,11 +690,22 @@ impl DocumentActor {
     }
 
     fn handle_watcher_event(&mut self, watcher_event: &WatcherEvent) {
-        let relative_file_path =
+        if watcher_event.event_type == WatcherEventType::Rescan {
+            return;
+        }
+        let Ok(relative_file_path) =
             RelativePath::try_from_path(&self.app_config.base_dir, &watcher_event.file_path)
-                .expect("Watcher event should have a path within the base directory");
+        else {
+            return;
+        };
 
-        if self.owns(&relative_file_path) {
+        if !self.owns(&relative_file_path) {
+            if let Some(store) = &mut self.store {
+                store
+                    .observe_save(&self.crdt_doc, &relative_file_path)
+                    .expect("observe editor save");
+            }
+        } else {
             match watcher_event.event_type {
                 WatcherEventType::Rescan => {} // The debounced scan follows every event.
                 WatcherEventType::Created | WatcherEventType::Changed => {
@@ -712,7 +796,9 @@ impl DocumentActor {
 
         connection.1.send(message).await.unwrap_or_else(|err| {
             error!("Failed to send message to editor: {err} Removing editor.");
-            self.editor_connections.remove(editor_id);
+            // A send can fail while an empty-file transaction is pending. Do
+            // not start another transaction from inside that transaction.
+            self.disconnected.push(*editor_id);
         });
     }
 
@@ -764,6 +850,12 @@ impl DocumentActor {
                         } else {
                             self.crdt_doc.import_disk(&relative_file_path, Some(bytes));
                         }
+                    } else if let Some(store) = &mut self.store
+                        && matches!(self.crdt_doc.current_file_content(&relative_file_path), Some(document::Content::String(s)) if s.as_bytes() == bytes)
+                    {
+                        store
+                            .saved(&relative_file_path)
+                            .expect("confirm editor save");
                     }
                 }
                 Err(e) => {
@@ -844,13 +936,32 @@ impl DocumentActor {
                 }
             }
             ComponentMessage::Close { file_path } => {
-                if self.crdt_doc.file_exists(file_path) {
-                    self.publish(HashSet::from([file_path.clone()]));
-                }
+                self.release_file(file_path);
             }
             ComponentMessage::Edit { file_path, delta } => {
+                // The original editor protocol leaves saving to the editor. Keyed
+                // RPC tools without the editor save handshake expect synchronous writes.
+                let editor_saves = self.store.is_some()
+                    && !self.owns(file_path)
+                    && (from_editor.is_none()
+                        || self.receipt.is_none()
+                        || self.empty_save.is_some());
+                if editor_saves {
+                    let heads = self.get_heads();
+                    if let Some(document::Content::String(before)) =
+                        self.crdt_doc.current_file_content(file_path)
+                    {
+                        self.store
+                            .as_mut()
+                            .unwrap()
+                            .defer(file_path, before, &heads)
+                            .expect("record editor save");
+                    }
+                }
                 self.crdt_doc.apply_delta_to_doc(delta, file_path).expect("Failed to apply delta to document while handling edit ComponentMessage. Probably the delta doesn't fit the document content.");
-                if let (Some(id), Some(notification)) = (from_editor, self.empty_save.take())
+                if let Some(id) = from_editor
+                    && editor_saves
+                    && !delta.0.is_empty()
                     && matches!(self.current_file_content(file_path),Some(document::Content::String(text)) if text.is_empty())
                 {
                     // VS Code rejects a save when the daemon has already replaced
@@ -861,14 +972,27 @@ impl DocumentActor {
                         .store
                         .as_ref()
                         .unwrap()
-                        .stage_empty(
-                            &mut self.crdt_doc,
-                            file_path.clone(),
-                            self.receipt.take().unwrap(),
-                        )
+                        .stage_empty(&mut self.crdt_doc, file_path.clone(), self.receipt.take())
                         .expect("journal empty file");
-                    self.send_to_editor_client(&id, OutgoingMessage::Notification(notification))
+                    if let Some(notification) = self.empty_save.take() {
+                        self.send_to_editor_client(
+                            &id,
+                            OutgoingMessage::Notification(notification),
+                        )
                         .await;
+                    } else {
+                        // 0.8.2 saves incoming edits but skips a locally cleared
+                        // buffer. An empty OT operation lets it save without
+                        // changing the text or losing revision accounting.
+                        self.send_to_editor(
+                            id,
+                            &ComponentMessage::Edit {
+                                file_path: file_path.clone(),
+                                delta: TextDelta(vec![crate::types::TextOp::Insert(String::new())]),
+                            },
+                        )
+                        .await;
+                    }
                     let deadline = Instant::now() + Duration::from_millis(200);
                     while path.metadata().is_ok_and(|m| m.len() != 0) && Instant::now() < deadline {
                         sleep(Duration::from_millis(5)).await;
@@ -876,17 +1000,32 @@ impl DocumentActor {
                     self.store
                         .as_mut()
                         .unwrap()
-                        .complete(tx)
+                        .complete(tx, &mut self.crdt_doc)
                         .expect("complete empty file");
+                    self.store
+                        .as_mut()
+                        .unwrap()
+                        .saved(file_path)
+                        .expect("confirm empty save");
                     let _ = self.doc_changed_ping_tx.send(());
+                } else if editor_saves {
+                    self.publish(HashSet::new());
                 } else {
                     self.publish(HashSet::from([file_path.clone()]));
+                    if let Some(store) = &mut self.store {
+                        store.saved(file_path).expect("confirm direct save");
+                    }
                 }
             }
             ComponentMessage::Cursor {
                 cursor_id,
                 cursor_state,
             } => {
+                if let Some(store) = &mut self.store {
+                    store
+                        .observe_save(&self.crdt_doc, &cursor_state.file_path)
+                        .expect("record editor save");
+                }
                 let next_sequence_number =
                     if let Some(old_cursor_state) = self.ephemeral_states.get_mut(cursor_id) {
                         old_cursor_state.sequence_number + 1
@@ -908,6 +1047,29 @@ impl DocumentActor {
         }
 
         self.broadcast_to_editors(from_editor, message).await;
+
+        if let ComponentMessage::Edit { file_path, .. } = message
+            && let Some(document::Content::String(text)) = self.current_file_content(file_path)
+        {
+            // A concurrent save may have contributed operations in addition
+            // to the one sent by the editor. Deliver those in OT order too.
+            let corrections: Vec<_> = self
+                .editor_connections
+                .iter()
+                .filter_map(|(&id, (editor, _))| {
+                    editor
+                        .correction(file_path, text)
+                        .map(|update| (id, update))
+                })
+                .collect();
+            for (id, update) in corrections {
+                if Some(id) == from_editor {
+                    to_editor.push(update);
+                } else {
+                    self.send_to_editor(id, &update).await;
+                }
+            }
+        }
 
         to_editor
     }
@@ -1029,6 +1191,9 @@ impl DocumentActor {
             };
             let stopping = matches!(message, DocMessage::Shutdown(_));
             self.handle_message(message).await;
+            for id in std::mem::take(&mut self.disconnected) {
+                self.disconnect(id);
+            }
             if stopping {
                 break;
             }
@@ -1154,14 +1319,14 @@ impl Daemon {
 
         let base_dir = &app_config.base_dir;
 
+        // Register the watcher before making the local editor socket visible.
+        spawn_file_watcher(&app_config, document_handle.clone());
+
         // Start socket listener.
         let socket_path = base_dir
             .join(config::CONFIG_DIR)
             .join(config::DEFAULT_SOCKET_NAME);
         editor::spawn_socket_listener(&socket_path, document_handle.clone(), prompt_bool)?;
-
-        // Start file watcher.
-        spawn_file_watcher(&app_config, document_handle.clone());
 
         if rescan {
             document_handle.send_message(DocMessage::RescanFiles).await;
@@ -1185,10 +1350,14 @@ impl Daemon {
                 .await;
         }
         if let Some(config::Peer::SecretAddress(ref secret_address)) = app_config.peer {
-            connection_manager
-                .connect(secret_address.clone())
-                .await
-                .context("Failed to connect to specified peer")?;
+            if rescan && !init {
+                connection_manager.resume(secret_address).await?;
+            } else {
+                connection_manager
+                    .connect(secret_address.clone())
+                    .await
+                    .context("Failed to connect to specified peer")?;
+            }
         }
 
         Ok(Self {

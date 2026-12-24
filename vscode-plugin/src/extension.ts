@@ -9,7 +9,7 @@ import * as rpc from "vscode-jsonrpc/node"
 import * as path from "path"
 import * as fs from "fs"
 import {createHash, randomUUID} from "node:crypto"
-var Mutex = require("async-mutex").Mutex
+import {Mutex} from "async-mutex"
 
 import {setCursor, getCursorInfo, drawCursors} from "./cursor"
 
@@ -83,6 +83,7 @@ interface DocumentOTState {
     version: number
     opening?: Promise<void>
     acknowledged?: Promise<boolean>
+    pending?: Edit[]
     closing?: boolean
     lastRequest?: string
 }
@@ -142,7 +143,17 @@ let configurations: {[key: string]: Configuration} = {}
 let clients: Client[] = []
 
 let t0 = Date.now()
-const mutex = new Mutex()
+// An open request or an applyEdit in one file must not delay another file.
+// Reopening the same URI still has to wait for the old close request.
+const mutexes = new Map<string, Mutex>()
+function mutexFor(uri: string): Mutex {
+    let lock = mutexes.get(uri)
+    if (!lock) {
+        lock = new Mutex()
+        mutexes.set(uri, lock)
+    }
+    return lock
+}
 // Only events from this buffer belong to its pending workspace.applyEdit.
 type Snapshot = {version: number; text: string; changes: readonly vscode.TextDocumentContentChangeEvent[]; reload: boolean}
 const applying = new WeakMap<vscode.TextDocument, Snapshot[]>()
@@ -259,8 +270,9 @@ async function processEditFromDaemon(client: Client, edit: Edit) {
     const state = client.ot_states[edit.uri]
     if (!state) return
     try {
-        await mutex.runExclusive(async () => {
-            if (client.ot_states[edit.uri] !== state || state.closing || state.opening) return
+        await mutexFor(edit.uri).runExclusive(async () => {
+            await state.opening
+            if (client.ot_states[edit.uri] !== state || state.closing) return
             const revision = state.revision
             if (edit.revision !== revision.editor) {
                 debug(`Received edit for revision ${edit.revision} (!= ${revision.editor}), ignoring`)
@@ -375,7 +387,7 @@ function activateConfigForTextDocument(name: string, document: vscode.TextDocume
     if (previous) {
         // Queue the snapshot taken at reopen, even if the old close is still
         // blocked on an earlier open. Later typing is queued behind this task.
-        void mutex.runExclusive(() => beginOpen(client, uri, state))
+        void mutexFor(uri).runExclusive(() => beginOpen(client, uri, state))
     } else {
         beginOpen(client, uri, state)
     }
@@ -405,7 +417,7 @@ async function processUserOpen(document: vscode.TextDocument) {
             const directory = findMarkerDirectory(path.dirname(filename), rootMarker)
             if (directory) {
                 activateConfigForTextDocument(name, document, directory)
-                return
+                break
             }
         }
     }
@@ -423,13 +435,17 @@ function processUserClose(document: vscode.TextDocument) {
     for (let client of clientsForDocument(document)) {
         const uri = document.uri.toString()
         if (client.ot_states[uri].document === document) client.ot_states[uri].closing = true
-        void mutex.runExclusive(async () => {
+        const lock = mutexFor(uri)
+        void lock.runExclusive(async () => {
             const state = client.ot_states[uri]
             if (!state || state.document !== document) return
             await state.opening
             if (client.ot_states[uri] !== state) return
+            await state.acknowledged
             delete client.ot_states[uri]
             void client.connection.sendRequest(closeType, {uri}).catch(e => debug(String(e)))
+        }).finally(() => {
+            if (!lock.isLocked() && mutexes.get(uri) === lock) mutexes.delete(uri)
         })
     }
 }
@@ -440,13 +456,29 @@ function sendDelta(client: Client, uri: string, delta: Delta[], diskReload = fal
     const request = {uri, revision: revision.daemon, delta, operationId: randomUUID(), diskReload, saveEmpty:true,
         baseHash: createHash("sha256").update(state.text).digest("hex")}
     state.lastRequest = request.operationId
-    const ack = client.connection.sendRequest(editType, request).then(() => true).catch((e) => {
-        vscode.window.showErrorMessage(`Error while sending edit to Teamtype daemon: ${e}`)
-        return false
-    })
-    // The daemon handles requests in order and checks the full base of each
-    // operation. A previous rejection must not disable all future saves.
-    state.acknowledged = ack
+    const pending = state.pending ??= []
+    pending.push(request)
+    const send = async () => {
+        // Every later request depends on this exact base. Keep failed requests
+        // at the front, including their IDs, until the daemon acknowledges them.
+        while (pending.length) {
+            const first = pending[0]
+            try {
+                await client.connection.sendRequest(editType, first)
+            } catch (e) {
+                vscode.window.showErrorMessage(`Error while sending edit to Teamtype daemon: ${e}`)
+                try {
+                    await client.connection.sendRequest(editType, first)
+                } catch {
+                    return false
+                }
+            }
+            pending.shift()
+            if (first === request) break
+        }
+        return true
+    }
+    state.acknowledged = state.acknowledged ? state.acknowledged.then(send) : send()
     revision.editor += 1
 }
 
@@ -520,7 +552,7 @@ function processUserEdit(event: vscode.TextDocumentChangeEvent) {
         return
     }
     for (const client of active) {
-        mutex.runExclusive(async () => {
+        mutexFor(document.uri.toString()).runExclusive(async () => {
             const state = client.ot_states[document.uri.toString()]
             if (!state || state.document !== document) return
             await state.opening
@@ -532,12 +564,20 @@ function processUserEdit(event: vscode.TextDocumentChangeEvent) {
 }
 
 function processSelection(event: vscode.TextEditorSelectionChangeEvent) {
-    for (let client of clientsForDocument(event.textEditor.document)) {
-        let uri = event.textEditor.document.uri.toString()
-        let content = client.ot_states[uri].content
-        let ranges = event.selections.map((s) => {
-            return vsCodeRangeToTeamtypeRange(content, s)
+    const document = event.textEditor.document
+    const uri = document.uri.toString()
+    const ranges = []
+    for (const range of event.selections) {
+        if (range.end.line >= document.lineCount || range.start.line >= document.lineCount) return
+        const start = document.lineAt(range.start.line).text
+        const end = document.lineAt(range.end.line).text
+        if (range.start.character > start.length || range.end.character > end.length) return
+        ranges.push({
+            start: {line: range.start.line, character: UTF16CodeUnitOffsetToCharOffset(range.start.character, start)},
+            end: {line: range.end.line, character: UTF16CodeUnitOffsetToCharOffset(range.end.character, end)},
         })
+    }
+    for (const client of clientsForDocument(document)) {
         client.connection.sendNotification(cursorType, {uri, ranges})
     }
 }

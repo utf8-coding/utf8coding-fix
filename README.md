@@ -12,12 +12,12 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 | 平台 | 下载 | 源码分支 |
 | --- | --- | --- |
-| Linux x86-64 / ARM64 | [v0.1.2_beta](https://github.com/utf8-coding/utf8coding-fix/releases/tag/v0.1.2_beta) | [linux-beta](https://github.com/utf8-coding/utf8coding-fix/tree/linux-beta) |
-| Windows x64 | [v0.1.3_canary](https://github.com/utf8-coding/utf8coding-fix/releases/tag/v0.1.3_canary) | [windows-canary](https://github.com/utf8-coding/utf8coding-fix/tree/windows-canary) |
+| Linux x86-64 / ARM64 | [v0.1.4_beta](https://github.com/utf8-coding/utf8coding-fix/releases/tag/v0.1.4_beta) | [linux-beta](https://github.com/utf8-coding/utf8coding-fix/tree/linux-beta) |
+| Windows x64 | [v0.1.5_alpha](https://github.com/utf8-coding/utf8coding-fix/releases/tag/v0.1.5_alpha) | [windows-canary](https://github.com/utf8-coding/utf8coding-fix/tree/windows-canary) |
 
 旧版有时会在重启后把同一段文字插入两次。接收端已经改了工作文件，编辑历史还没保存就退出，重启时会把这段文字当作一次新的离线输入。这个版本先把操作写入磁盘，再更新工作文件和通知其他节点。重启时先恢复未完成的写入，再读取真正的离线修改。
 
-程序还会分批加载历史，定期保存快照。脚本可以带上操作 ID，在丢失响应后重试。详见 [Linux x86-64 / ARM64 下载、实测数据和迁移说明](https://github.com/utf8-coding/utf8coding-fix/releases/tag/v0.1.2_beta)。
+本版修复了快速输入时后台退出、远端编辑被发回以及文件名含特殊字符时同步错误等问题。已有项目可以在断网时启动，恢复连接后继续同步。详见[更新说明](RELEASE_NOTES.md)和[测试记录](https://github.com/utf8-coding/teamtype-wrapper/blob/v0.1.4_beta/durable/TEST-RESULTS.md)。
 
 本分支基于 [Teamtype 0.9.3](https://github.com/teamtype/teamtype/tree/v0.9.3)，修复代码由 AI 编写。保留上游作者署名，沿用 AGPL-3.0-or-later 许可。以下是上游项目的原始说明。
 

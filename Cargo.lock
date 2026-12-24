@@ -3,6 +3,20 @@
 version = 4
 
 [[package]]
+name = "acto"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13f9a80c177eba54ec3ae155ab4f22eebbe05736ab54290f163386a18b5ced50"
+dependencies = [
+ "parking_lot",
+ "pin-project-lite",
+ "rustc_version",
+ "smol_str 0.1.24",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -432,7 +446,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "sha2 0.11.1",
- "smol_str",
+ "smol_str 0.3.7",
  "thiserror 2.0.21",
  "tinyvec",
  "tracing",
@@ -1265,7 +1279,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "e2e-tests"
-version = "0.1.2-beta"
+version = "0.1.4-beta"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2328,6 +2342,7 @@ dependencies = [
  "strum",
  "stun-rs",
  "surge-ping",
+ "swarm-discovery",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -4333,6 +4348,12 @@ checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
 
 [[package]]
 name = "smol_str"
+version = "0.1.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fad6c857cbab2627dcf01ec85a623ca4e7dcb5691cbaa3d7fb7653671f0d09c9"
+
+[[package]]
+name = "smol_str"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eeb7109d23f319619d4cc0de5464613c8b7b1a09db2774a58101459cf6be2f10"
@@ -4534,6 +4555,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "swarm-discovery"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3a95032b94c1dc318f55e0b130e3d2176cda022310a65c3df0092764ea69562"
+dependencies = [
+ "acto",
+ "anyhow",
+ "hickory-proto",
+ "rand 0.8.8",
+ "socket2 0.5.10",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "syn"
 version = "1.0.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4637,7 +4673,7 @@ dependencies = [
 
 [[package]]
 name = "teamtype"
-version = "0.1.2-beta"
+version = "0.1.4-beta"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4663,6 +4699,7 @@ dependencies = [
  "regex",
  "ropey",
  "rust-ini",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",

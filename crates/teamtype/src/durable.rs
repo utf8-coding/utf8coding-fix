@@ -6,6 +6,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, ensure};
 use automerge::ChangeHash;
@@ -39,7 +41,7 @@ fn ensure_parent(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("missing parent")?;
     let mut tmp = NamedTempFile::new_in(dir)?;
     tmp.write_all(bytes)?;
@@ -98,11 +100,293 @@ pub(crate) struct Commit {
     stage: String,
 }
 
+// While an editor owns the worktree file, its save may trail the durable
+// history. These are exact versions of this file, never edit identities.
+#[derive(Default, Serialize, Deserialize)]
+struct EditorFile {
+    before: HashSet<Hash>,
+    base: Vec<Hash>,
+    // The original editor-v1 fields remain readable by the earlier build.
+    // Optional per-version heads follow the original map in the same record.
+    #[serde(skip)]
+    versions: Vec<(Hash, Vec<Hash>)>,
+}
+
+impl EditorFile {
+    // A save may follow an earlier notification while newer ones are queued.
+    // Discard only the versions that the editor has already saved past.
+    fn advance(&mut self, digest: Hash) -> bool {
+        let Some(i) = self.versions.iter().position(|(h, _)| *h == digest) else {
+            return false;
+        };
+        self.base = self.versions.drain(..=i).next_back().unwrap().1;
+        self.before.clear();
+        self.before.insert(digest);
+        self.before.extend(self.versions.iter().map(|(h, _)| *h));
+        true
+    }
+}
+
+type EditorVersions = HashMap<RelativePath, Vec<(Hash, Vec<Hash>)>>;
+type Observations = HashMap<RelativePath, Hash>;
+
+const EXIT_RECORD: &str = "editor-exit-v1";
+const OBSERVER_ARG: &str = "--record-editor-exit-v1";
+static CLI: OnceLock<PathBuf> = OnceLock::new();
+
+// Linux queues directory updates and the close of a daemon-only file handle
+// on the same inotify instance, even if the helper has been descheduled.
+#[cfg(target_os = "linux")]
+mod ordered_exit {
+    use super::*;
+    use rustix::fs::{
+        OFlags, fcntl_setfl,
+        inotify::{self, ReadFlags, WatchFlags},
+    };
+    use std::mem::MaybeUninit;
+    use std::os::{
+        fd::{AsFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    };
+
+    pub(super) struct Queue {
+        pub events: OwnedFd,
+        pub marker_watch: i32,
+        _marker: File,
+    }
+
+    impl Queue {
+        pub fn new(base: &Path) -> Result<Self> {
+            let path = base.join(".teamtype").join(EXIT_RECORD);
+            atomic_write(&path, &[])?;
+            let marker = OpenOptions::new().write(true).open(&path)?;
+            let events = inotify::init(inotify::CreateFlags::CLOEXEC)?;
+            let marker_watch = inotify::add_watch(&events, &path, WatchFlags::CLOSE_WRITE)?;
+            Ok(Self {
+                events,
+                marker_watch,
+                _marker: marker,
+            })
+        }
+    }
+
+    pub fn watch(fd: impl AsFd, file: &Path) -> Result<i32> {
+        let flags = WatchFlags::MODIFY
+            | WatchFlags::CLOSE_WRITE
+            | WatchFlags::MOVE
+            | WatchFlags::CREATE
+            | WatchFlags::DELETE
+            | WatchFlags::ONLYDIR;
+        Ok(inotify::add_watch(
+            fd,
+            file.parent().context("missing parent")?,
+            flags,
+        )?)
+    }
+
+    type Names = HashSet<(i32, Vec<u8>)>;
+    pub(super) struct Writes {
+        earlier: Names,
+        later: Names,
+        overflow: bool,
+    }
+
+    impl Writes {
+        pub fn wait(marker: i32) -> Result<Self> {
+            let input = std::io::stdin();
+            let mut buffer = [MaybeUninit::uninit(); 8192];
+            let mut reader = inotify::Reader::new(&input, &mut buffer);
+            let mut writes = Self {
+                earlier: Names::new(),
+                later: Names::new(),
+                overflow: false,
+            };
+            let mut exited = false;
+            loop {
+                let event = match reader.next() {
+                    Ok(event) => event,
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(rustix::io::Errno::AGAIN) if exited => return Ok(writes),
+                    Err(e) => return Err(e.into()),
+                };
+                if event.events().contains(ReadFlags::QUEUE_OVERFLOW) {
+                    return Err(anyhow::anyhow!("editor observation queue overflow"));
+                }
+                if event.wd() == marker {
+                    ensure!(
+                        event.events().contains(ReadFlags::CLOSE_WRITE),
+                        "editor marker removed"
+                    );
+                    exited = true;
+                    fcntl_setfl(&input, OFlags::NONBLOCK)?;
+                } else if let Some(name) = event.file_name() {
+                    let set = if exited {
+                        &mut writes.later
+                    } else {
+                        &mut writes.earlier
+                    };
+                    if set.len() < 16384 {
+                        set.insert((event.wd(), name.to_bytes().to_vec()));
+                    } else {
+                        writes.overflow = true;
+                    }
+                }
+            }
+        }
+
+        pub fn after_exit(&self, file: &Path) -> Option<bool> {
+            let key = (
+                watch(std::io::stdin(), file).ok()?,
+                file.file_name()?.as_bytes().to_vec(),
+            );
+            self.later
+                .contains(&key)
+                .then(|| !self.overflow && !self.earlier.contains(&key))
+        }
+    }
+}
+
+// The helper runs without Tokio, a document, or a network endpoint.
+// Only the daemon may alter editor-v1 or the document.
+#[doc(hidden)]
+pub fn editor_observer_entry() -> Result<bool> {
+    if std::env::args_os().nth(1).as_deref() != Some(OBSERVER_ARG.as_ref()) {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = CLI.set(exe);
+        }
+        return Ok(false);
+    }
+    let base = std::env::current_dir()?.canonicalize()?;
+    let dir = base.join(".teamtype");
+    ensure!(
+        dir.canonicalize()? == dir,
+        "invalid editor record directory"
+    );
+    let path = dir.join(EXIT_RECORD);
+    ensure!(!path.is_symlink(), "invalid editor exit record");
+    let mut output = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .read(true)
+        .open(path)?;
+    output.try_lock()?;
+    output.set_len(0)?;
+    #[cfg(target_os = "linux")]
+    let marker = std::env::args()
+        .nth(2)
+        .context("missing editor marker")?
+        .parse()?;
+    let mut ready = std::io::stdout().lock();
+    ready.write_all(&[1])?;
+    ready.flush()?;
+    #[cfg(target_os = "linux")]
+    let writes = ordered_exit::Writes::wait(marker)?;
+    #[cfg(not(target_os = "linux"))]
+    if std::io::stdin().read(&mut [0])? != 0 {
+        return Ok(true);
+    }
+    let Some(raw) = disk(&dir.join("editor-v1"))? else {
+        return Ok(true);
+    };
+    ensure!(
+        raw.len() >= 32 && hash(&raw[32..]) == raw[..32],
+        "invalid editor index"
+    );
+    let (editors, _extra): (HashMap<RelativePath, EditorFile>, _) =
+        postcard::take_from_bytes(&raw[32..])?;
+    #[cfg(target_os = "linux")]
+    let versions: EditorVersions = if _extra.is_empty() {
+        HashMap::new()
+    } else {
+        postcard::from_bytes(_extra)?
+    };
+    let mut seen = HashMap::new();
+    for (name, _entry) in editors {
+        #[cfg(target_os = "linux")]
+        if let Some(unchanged_before_exit) = writes.after_exit(&base.join(&name)) {
+            // A late read would attribute an offline user's bytes to the editor.
+            // Recover the original preimage only when there was no earlier write.
+            if unchanged_before_exit {
+                let mut candidates = _entry.before;
+                if let Some(history) = versions.get(&name) {
+                    for (digest, _) in history {
+                        candidates.remove(digest);
+                    }
+                }
+                if candidates.len() == 1 {
+                    seen.insert(name, *candidates.iter().next().unwrap());
+                }
+            }
+            continue;
+        }
+        if let Ok(file) = check_inside_base_dir_and_canonicalize(&base, &base.join(&name))
+            && !file.starts_with(&dir)
+            && file.is_file()
+            && let Ok(mut input) = File::open(file)
+        {
+            let mut digest = Sha256::new();
+            if std::io::copy(&mut input, &mut digest).is_ok() {
+                seen.insert(name, Hash::from(digest.finalize()));
+            }
+        }
+    }
+    let data = postcard::to_extend(&seen, raw[..32].to_vec())?;
+    output.write_all(&data)?;
+    output.write_all(&hash(&data))?;
+    output.sync_all()?;
+    Ok(true)
+}
+
+struct Observer {
+    child: Child,
+    #[cfg(target_os = "linux")]
+    queue: ordered_exit::Queue,
+}
+
+impl Observer {
+    fn start(exe: &Path, base: &Path) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let queue = ordered_exit::Queue::new(base)?;
+        #[cfg(target_os = "linux")]
+        let input = Stdio::from(queue.events.try_clone()?);
+        #[cfg(not(target_os = "linux"))]
+        let input = Stdio::piped();
+        let mut command = Command::new(exe);
+        command.current_dir(base).arg(OBSERVER_ARG);
+        #[cfg(target_os = "linux")]
+        command.arg(queue.marker_watch.to_string());
+        let mut child = Self {
+            child: command
+                .stdin(input)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?,
+            #[cfg(target_os = "linux")]
+            queue,
+        };
+        let mut ready = [0];
+        child.child.stdout.take().unwrap().read_exact(&mut ready)?;
+        ensure!(ready == [1], "editor observer did not start");
+        Ok(child)
+    }
+}
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 pub(crate) struct Store {
     base: PathBuf,
     dir: PathBuf,
     _lock: File,
     receipts: HashMap<Hash, Hash>,
+    editors: HashMap<RelativePath, EditorFile>,
+    observations: Observations,
+    observer: Option<Observer>,
     unsnapshotted_bytes: usize,
     unsnapshotted_commits: usize,
     snapshot_due: Option<Instant>,
@@ -126,15 +410,38 @@ impl Store {
             dir,
             _lock: lock,
             receipts: HashMap::new(),
+            editors: HashMap::new(),
+            observations: HashMap::new(),
+            observer: None,
             unsnapshotted_bytes: 0,
             unsnapshotted_commits: 0,
             snapshot_due: None,
         };
-        for name in ["doc", "pending-v1", "receipts-v1"] {
+        for name in ["doc", "pending-v1", "receipts-v1", "editor-v1", EXIT_RECORD] {
             ensure!(
                 !store.dir.join(name).is_symlink(),
                 "symlink in Teamtype storage"
             );
+        }
+        if let Some(data) = disk(&store.dir.join("editor-v1"))? {
+            ensure!(
+                data.len() >= 32 && hash(&data[32..]) == data[..32],
+                "invalid editor projection index"
+            );
+            let (entries, extra) = postcard::take_from_bytes(&data[32..])?;
+            store.editors = entries;
+            if !extra.is_empty() {
+                let (versions, remaining): (EditorVersions, _) = postcard::take_from_bytes(extra)?;
+                for (path, heads) in versions {
+                    if let Some(entry) = store.editors.get_mut(&path) {
+                        entry.versions = heads;
+                    }
+                }
+                if !remaining.is_empty() {
+                    store.observations = postcard::from_bytes(remaining)?;
+                }
+            }
+            store.recover_observations(&data[..32])?;
         }
         if let Some(raw) = disk(&store.dir.join("pending-v1"))? {
             ensure!(
@@ -175,6 +482,190 @@ impl Store {
             BufReader::new(file),
             size,
         )?))
+    }
+
+    fn save_editors(&self) -> Result<()> {
+        let path = self.dir.join("editor-v1");
+        if self.editors.is_empty() {
+            fs::remove_file(path)?;
+            return sync_dir(&self.dir);
+        }
+        let mut record = postcard::to_extend(&self.editors, vec![0; 32])?;
+        let versions: HashMap<_, _> = self
+            .editors
+            .iter()
+            .filter(|(_, entry)| !entry.versions.is_empty())
+            .map(|(path, entry)| (path, &entry.versions))
+            .collect();
+        record = postcard::to_extend(&versions, record)?;
+        // Completing one file changes the index checksum. Keep the original
+        // observations for the other files across a second interruption.
+        if !self.observations.is_empty() {
+            record = postcard::to_extend(&self.observations, record)?;
+        }
+        let checksum = hash(&record[32..]);
+        record[..32].copy_from_slice(&checksum);
+        atomic_write(&path, &record)
+    }
+
+    fn recover_observations(&mut self, index: &[u8]) -> Result<()> {
+        let path = self.dir.join(EXIT_RECORD);
+        if self.editors.is_empty() || !path.is_file() {
+            return Ok(());
+        }
+        let mut file = File::open(path)?;
+        // A restart can win the race with the observer's fsync. A frozen
+        // observer must not keep an otherwise recoverable project offline.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => {
+                    tracing::warn!("Editor exit record unavailable: {error}");
+                    return Ok(());
+                }
+            }
+        }
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
+        if data.len() < 64
+            || &data[..32] != index
+            || hash(&data[..data.len() - 32]) != data[data.len() - 32..]
+        {
+            return Ok(());
+        }
+        self.observations = postcard::from_bytes(&data[32..data.len() - 32])?;
+        Ok(())
+    }
+
+    // Write the preimage before committing. A crash before the commit leaves
+    // the original document and a harmless pointer to that same version.
+    pub fn defer(&mut self, path: &RelativePath, before: &str, heads: &[ChangeHash]) -> Result<()> {
+        if let Some(observer) = &mut self.observer
+            && observer.child.try_wait()?.is_some()
+        {
+            self.observer = None;
+        }
+        if self.observer.is_none()
+            && let Some(exe) = CLI.get()
+        {
+            match Observer::start(exe, &self.base) {
+                Ok(observer) => self.observer = Some(observer),
+                Err(e) => tracing::warn!("Could not observe editor saves on unexpected exit: {e}"),
+            }
+        }
+        let target = self.target(path)?;
+        #[cfg(target_os = "linux")]
+        if let Some(observer) = &self.observer
+            && let Err(e) = ordered_exit::watch(&observer.queue.events, &target)
+        {
+            tracing::warn!("Could not watch editor save order: {e}");
+        }
+        let current = disk(&target)?;
+        let entry = self.editors.entry(path.clone()).or_default();
+        if current.as_deref() == Some(before.as_bytes()) {
+            *entry = EditorFile::default();
+        } else if !entry.versions.is_empty()
+            && let Some(data) = current
+        {
+            entry.advance(hash(&data));
+        }
+        let digest = hash(before.as_bytes());
+        let version: Vec<_> = heads.iter().map(|h| h.0).collect();
+        if entry.before.is_empty() {
+            entry.base = version;
+        } else {
+            entry.versions.push((digest, version));
+        }
+        entry.before.insert(digest);
+        self.save_editors()
+    }
+
+    pub fn editor_paths(&self) -> Vec<RelativePath> {
+        self.editors.keys().cloned().collect()
+    }
+
+    pub fn observe_save(&mut self, doc: &Document, path: &RelativePath) -> Result<()> {
+        if self.editors.contains_key(path) {
+            let target = self.target(path)?;
+            if let Ok(Some(actual)) = disk(&target) {
+                if doc.current_file_content(path).map(bytes) == Some(actual.as_slice()) {
+                    self.saved(path)?;
+                } else if let Some(entry) = self.editors.get_mut(path)
+                    && !entry.versions.is_empty()
+                    && entry.advance(hash(&actual))
+                {
+                    self.save_editors()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn saved(&mut self, path: &RelativePath) -> Result<()> {
+        if self.editors.contains_key(path) {
+            // Keep the marker until the worktree version is durable too.
+            let target = self.target(path)?;
+            if target.is_file() {
+                OpenOptions::new()
+                    .read(true)
+                    .write(cfg!(windows))
+                    .open(&target)?
+                    .sync_all()?;
+            }
+            if let Some(parent) = target.parent().filter(|dir| dir.is_dir()) {
+                sync_dir(parent)?;
+            }
+            self.editors.remove(path);
+            self.observations.remove(path);
+            self.save_editors()?;
+        }
+        Ok(())
+    }
+
+    // Called with no remaining editor writers, including immediately after
+    // journal recovery. Never let the startup scan import a stale projection.
+    pub fn finish_editor(&mut self, doc: &mut Document, path: &RelativePath) -> Result<()> {
+        let Some(entry) = self.editors.get(path) else {
+            return Ok(());
+        };
+        let expected = doc.current_file_content(path).map(bytes);
+        let observed = self.observations.get(path);
+        if observed.is_some_and(|h| expected.is_some_and(|s| hash(s) == *h)) {
+            // The startup scan can import later edits directly at the latest heads.
+            return self.saved(path);
+        }
+        let actual = disk(&self.target(path)?)?;
+        let verified_base = observed.and_then(|digest| {
+            let version = entry
+                .versions
+                .iter()
+                .find(|(h, _)| h == digest)
+                .map_or(&entry.base, |(_, heads)| heads);
+            let heads: Vec<_> = version.iter().copied().map(ChangeHash).collect();
+            doc.file_content_at(path, &heads)
+                .is_ok_and(|s| hash(s.as_bytes()) == *digest)
+                .then_some(heads)
+        });
+        // With a known exit version, a later write can be an undo or an
+        // independent edit even when it exactly matches another known version.
+        let offline = verified_base.is_some() && actual.as_deref().map(hash).as_ref() != observed;
+        if offline || actual.as_deref() != expected {
+            if let Some(data) = actual {
+                if offline || !entry.before.contains(&hash(&data)) {
+                    let heads = verified_base
+                        .unwrap_or_else(|| entry.base.iter().copied().map(ChangeHash).collect());
+                    doc.merge_editor_save(path, data, &heads)?;
+                }
+            } else {
+                doc.remove_file(path);
+            }
+            self.commit(doc, HashSet::from([path.clone()]), None)?;
+        }
+        self.saved(path)
     }
 
     pub fn checkpoint(&mut self, doc: &mut Document) -> Result<()> {
@@ -291,6 +782,15 @@ impl Store {
     ) -> Result<()> {
         let changes = doc.save_incremental();
         let mut local = Vec::new();
+        let mut paths = paths;
+        for path in paths.difference(unowned).cloned().collect::<Vec<_>>() {
+            if let Ok(before) = doc.file_content_at(&path, base)
+                && matches!(doc.current_file_content(&path), Some(Content::String(_)))
+            {
+                self.defer(&path, &before, base)?;
+                paths.remove(&path);
+            }
+        }
         for path in unowned {
             if let Ok(before) = doc.file_content_at(path, base) {
                 let actual = disk(&self.target(path)?)?;
@@ -318,7 +818,7 @@ impl Store {
         &self,
         doc: &mut Document,
         path: RelativePath,
-        receipt: Receipt,
+        receipt: Option<Receipt>,
     ) -> Result<Commit> {
         let offset = fs::metadata(self.dir.join("doc"))?.len();
         let changes = doc.save_incremental();
@@ -328,13 +828,13 @@ impl Store {
             changes,
             Vec::new(),
             offset,
-            Some(receipt),
+            receipt,
         )
     }
 
     fn finish(
         &mut self,
-        doc: &Document,
+        doc: &mut Document,
         paths: HashSet<RelativePath>,
         changes: Vec<u8>,
         offline: Vec<u8>,
@@ -345,11 +845,13 @@ impl Store {
         }
         let offset = fs::metadata(self.dir.join("doc"))?.len();
         let tx = self.prepare(doc, paths, changes, offline, offset, receipt)?;
-        self.complete(tx)
+        self.complete(tx, doc)
     }
 
-    pub fn complete(&mut self, tx: Commit) -> Result<()> {
-        self.install(&tx, false)?;
+    pub fn complete(&mut self, tx: Commit, doc: &mut Document) -> Result<()> {
+        if let Some(extra) = self.install(&tx, false)? {
+            doc.installed_changes(&extra[tx.offline.len()..])?;
+        }
         let added = tx.changes.len() + tx.offline.len();
         if added > 0 {
             let now = Instant::now();
@@ -385,7 +887,7 @@ impl Store {
             let dest = self.target(&path)?;
             let old = disk(&dest)?;
             let new = doc.current_file_content(&path).map(bytes);
-            if old.as_deref() == new
+            if (old.as_deref() == new && !self.editors.contains_key(&path))
                 || (old.is_some() && new.is_some() && path.starts_with(".git/objects"))
             {
                 continue;
@@ -437,7 +939,18 @@ impl Store {
         Ok(tx)
     }
 
-    fn install(&self, tx: &Commit, recovery: bool) -> Result<()> {
+    fn install(&mut self, tx: &Commit, recovery: bool) -> Result<Option<Vec<u8>>> {
+        let mut replacement = None;
+        loop {
+            let attempt = replacement.as_ref().unwrap_or(tx);
+            match self.try_install(attempt, recovery)? {
+                None => return Ok(replacement.map(|tx| tx.offline)),
+                Some(next) => replacement = Some(next),
+            }
+        }
+    }
+
+    fn try_install(&mut self, tx: &Commit, recovery: bool) -> Result<Option<Commit>> {
         let stage = self.dir.join(&tx.stage);
         ensure!(
             stage.is_dir() && !stage.is_symlink() && tx.tail == self.tail(tx.offset)?,
@@ -458,10 +971,6 @@ impl Store {
             let current = disk(&dest)?;
             let digest = current.as_deref().map(hash);
             if digest != update.before && digest != update.after {
-                ensure!(
-                    recovery,
-                    "file changed during installation, recover from journal"
-                );
                 changed.push((update.path.clone(), current));
                 continue;
             }
@@ -498,7 +1007,7 @@ impl Store {
             // pre-commit document. Import it there, then merge the original IDs.
             let next = self.merge_offline(tx, changed)?;
             fs::remove_dir_all(stage)?;
-            return self.install(&next, false);
+            return Ok(Some(next));
         }
         // A short append is recoverable. Never truncate a different history.
         let mut file = OpenOptions::new()
@@ -523,10 +1032,15 @@ impl Store {
         if let Some(receipt) = &tx.receipt {
             self.append_receipt(receipt)?;
         }
+        // Retire the preimage before dropping the redo record. Otherwise a
+        // second crash can import the worktree we just installed as another edit.
+        for update in &tx.files {
+            self.saved(&update.path)?;
+        }
         fs::remove_file(self.dir.join("pending-v1"))?;
         sync_dir(&self.dir)?;
         fs::remove_dir_all(stage)?;
-        Ok(())
+        Ok(None)
     }
 
     fn merge_offline(
@@ -643,6 +1157,43 @@ mod tests {
     }
 
     #[test]
+    fn second_crash_during_editor_recovery_keeps_other_file_observations() {
+        let (dir, mut store, mut doc, first) = project();
+        let second = RelativePath::new("other.txt");
+        let other = dir.path().join(&second);
+        fs::write(&other, "base\n").unwrap();
+        doc.update_text("base\n", &second);
+        store.checkpoint(&mut doc).unwrap();
+        for path in [&first, &second] {
+            store.defer(path, "base\n", &doc.get_heads()).unwrap();
+            doc.update_text("base!\n", path);
+            store.commit(&mut doc, HashSet::new(), None).unwrap();
+            store.observations.insert(path.clone(), hash(b"base\n"));
+        }
+        store.save_editors().unwrap();
+        // Crash after the first file was installed but before its journal was retired.
+        let tx = pending(&store, &mut doc, &first);
+        fs::rename(store.dir.join(tx.stage).join("0"), dir.path().join(&first)).unwrap();
+        drop(store);
+        let recovered = Store::open(dir.path()).unwrap();
+        assert_eq!(recovered.editor_paths(), vec![second.clone()]);
+        drop(recovered);
+        // Crash again before the second file is reconciled. The user types an
+        // identical insertion on the still-unmodified second file.
+        fs::write(&other, "base!\n").unwrap();
+        let mut resumed = Store::open(dir.path()).unwrap();
+        let mut doc = resumed.load().unwrap();
+        resumed.finish_editor(&mut doc, &second).unwrap();
+        assert_eq!(fs::read_to_string(&other).unwrap(), "base!!\n");
+        assert_eq!(
+            fs::read_to_string(dir.path().join(first)).unwrap(),
+            "base!\n"
+        );
+        assert_eq!(resumed.load().unwrap().get_heads().len(), 2);
+        assert!(resumed.editor_paths().is_empty());
+    }
+
+    #[test]
     fn preserve_offline_change_before_uninstalled_replacement() {
         let (dir, store, mut doc, file) = project();
         doc.update_text("base\nremote\n", &file);
@@ -680,7 +1231,7 @@ mod tests {
         let tx = pending(&store, &mut doc, &file);
         assert!(store.checkpoint(&mut doc).is_err());
         assert_eq!(fs::read(store.dir.join("doc")).unwrap(), saved);
-        store.complete(tx).unwrap();
+        store.complete(tx, &mut doc).unwrap();
         assert_eq!(store.deadline(), Some(first));
         store.checkpoint_if_dirty(&mut doc);
         assert!(store.deadline().is_none());

@@ -28,6 +28,8 @@ pub struct EditorConnection {
     app_config: AppConfig,
     /// There's one [`OTServer`] per open buffer.
     ot_servers: HashMap<RelativePath, OTServer>,
+    // Editors identify buffers by the exact URI, including drive casing and escaping.
+    open_uris: HashMap<RelativePath, String>,
     /// The name other people see.
     username: Option<String>,
 }
@@ -39,12 +41,34 @@ impl EditorConnection {
             username: app_config.username.clone(),
             app_config,
             ot_servers: HashMap::new(),
+            open_uris: HashMap::new(),
         }
     }
 
     #[must_use]
     pub fn owns(&self, file_path: &RelativePath) -> bool {
         self.ot_servers.contains_key(file_path)
+    }
+
+    pub fn open_files(&self) -> impl Iterator<Item = &RelativePath> {
+        self.ot_servers.keys()
+    }
+
+    pub fn correction(&self, path: &RelativePath, text: &str) -> Option<ComponentMessage> {
+        let before = self.ot_servers.get(path)?.current_content();
+        (before != text).then(|| ComponentMessage::Edit {
+            file_path: path.clone(),
+            delta: dissimilar::diff(before, text).into(),
+        })
+    }
+
+    fn editor_uri(&self, file_path: &RelativePath) -> String {
+        self.open_uris.get(file_path).cloned().unwrap_or_else(|| {
+            AbsolutePath::from_parts(&self.app_config.base_dir, file_path)
+                .expect("absolute project path")
+                .to_file_uri()
+                .to_string()
+        })
     }
 
     /// A message from inside is either an edit from another local editor or an edit that came
@@ -60,12 +84,8 @@ impl EditorConnection {
                     debug!("Applying incoming CRDT patch for {file_path}");
                     let rev_text_delta_for_editor = ot_server.apply_crdt_change(delta).expect("Failed to apply delta originating from another component to OT Server. Probably the delta is invalid.");
 
-                    let uri = AbsolutePath::from_parts(&self.app_config.base_dir, file_path)
-                        .expect("Should be able to construct absolute URI")
-                        .to_file_uri();
-
                     vec![EditorProtocolMessageToEditor::Edit {
-                        uri: uri.to_string(),
+                        uri: self.editor_uri(file_path),
                         delta: rev_text_delta_for_editor.delta,
                         revision: rev_text_delta_for_editor.revision,
                     }]
@@ -78,15 +98,10 @@ impl EditorConnection {
                 cursor_id,
                 cursor_state,
             } => {
-                let uri =
-                    AbsolutePath::from_parts(&self.app_config.base_dir, &cursor_state.file_path)
-                        .expect("Should be able to construct absolute URI")
-                        .to_file_uri();
-
                 vec![EditorProtocolMessageToEditor::Cursor {
                     userid: cursor_id.clone(),
                     name: cursor_state.name.clone(),
-                    uri: uri.to_string(),
+                    uri: self.editor_uri(&cursor_state.file_path),
                     ranges: cursor_state.ranges.clone(),
                 }]
             }
@@ -116,8 +131,9 @@ impl EditorConnection {
 
         match message {
             EditorProtocolMessageFromEditor::Open { uri, content } => {
-                let uri = FileUri::try_from(uri.clone()).map_err(anyhow_err_to_protocol_err)?;
-                let absolute_path = uri.to_absolute_path();
+                let absolute_path = FileUri::try_from(uri.clone())
+                    .map_err(anyhow_err_to_protocol_err)?
+                    .to_absolute_path();
                 let relative_path =
                     RelativePath::try_from_absolute(&self.app_config.base_dir, &absolute_path)
                         .map_err(anyhow_err_to_protocol_err)?;
@@ -143,7 +159,17 @@ impl EditorConnection {
                     });
                 }
 
+                let bytes = sandbox::read_file(&self.app_config.base_dir, &absolute_path)
+                    .map_err(anyhow_err_to_protocol_err)?;
+                if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+                    return Err(EditorProtocolMessageError {
+                        code: -32602,
+                        message: "Cannot open binary data as text".into(),
+                        data: None,
+                    });
+                }
                 let ot_server = OTServer::new(content.clone());
+                self.open_uris.insert(relative_path.clone(), uri.clone());
                 self.ot_servers.insert(relative_path.clone(), ot_server);
 
                 Ok((
@@ -162,7 +188,14 @@ impl EditorConnection {
                         .map_err(anyhow_err_to_protocol_err)?;
 
                 debug!("Got a 'close' message for {relative_path}");
-                self.ot_servers.remove(&relative_path);
+                if self.ot_servers.remove(&relative_path).is_none() {
+                    return Err(EditorProtocolMessageError {
+                        code: -1,
+                        message: "File not open".into(),
+                        data: None,
+                    });
+                }
+                self.open_uris.remove(&relative_path);
 
                 Ok((
                     ComponentMessage::Close {
@@ -222,12 +255,13 @@ impl EditorConnection {
                     });
                 };
 
-                let uri = AbsolutePath::from_parts(&self.app_config.base_dir, &relative_path)
-                    .expect("Should be able to construct absolute URI")
-                    .to_file_uri();
+                let uri = self.editor_uri(&relative_path);
 
                 let messages_to_editor = rev_deltas_for_editor
                     .into_iter()
+                    // An editor can reject an empty save notification. Never
+                    // keep retrying an operation that changes no characters.
+                    .filter(|item| !delta.0.is_empty() || !item.delta.0.is_empty())
                     .map(|rev_delta_for_editor| EditorProtocolMessageToEditor::Edit {
                         uri: uri.to_string(),
                         delta: rev_delta_for_editor.delta,
@@ -308,6 +342,9 @@ mod tests {
         let dir = tempdir().expect("Failed to create temp directory");
         let file = dir.path().join("file");
         fs::write(&file, "hello").expect("Failed to write file");
+        let uri = url::Url::from_file_path(&file).unwrap().to_string();
+        #[cfg(windows)]
+        let uri = format!("file:///{}%3A{}", uri[8..9].to_lowercase(), &uri[10..]);
 
         let app_config = AppConfig {
             base_dir: dir.path().to_path_buf(),
@@ -319,7 +356,7 @@ mod tests {
         // Editor opens the file.
         let result =
             editor_connection.message_from_editor(&EditorProtocolMessageFromEditor::Open {
-                uri: format!("file://{}", file.display()),
+                uri: uri.clone(),
                 content: "initial content".to_string(),
             });
         assert_eq!(
@@ -342,7 +379,7 @@ mod tests {
         assert_eq!(
             result,
             vec![EditorProtocolMessageToEditor::Edit {
-                uri: format!("file://{}", file.display()),
+                uri: uri.clone(),
                 revision: 0,
                 delta: ed_delta_single((0, 1), (0, 1), "x")
             }]
@@ -351,7 +388,7 @@ mod tests {
         // Editor sends an edit.
         let result =
             editor_connection.message_from_editor(&EditorProtocolMessageFromEditor::Edit {
-                uri: format!("file://{}", file.display()),
+                uri: uri.clone(),
                 revision: 0,
                 operation_id: None,
                 base_hash: None,
@@ -371,7 +408,7 @@ mod tests {
         assert_eq!(
             messages_to_editor,
             vec![EditorProtocolMessageToEditor::Edit {
-                uri: format!("file://{}", file.display()),
+                uri,
                 revision: 1,
                 delta: ed_delta_single((0, 1), (0, 1), "x") // Delta is still the
                                                             // same.

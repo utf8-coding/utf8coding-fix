@@ -27,8 +27,11 @@ impl AbsolutePath {
     }
 
     pub fn to_file_uri(&self) -> FileUri {
-        FileUri::try_from(format!("file://{}", self.0.display()))
-            .expect("Should be able to create File URI from absolute path")
+        FileUri(
+            Url::from_file_path(&self.0)
+                .expect("absolute file path")
+                .to_string(),
+        )
     }
 }
 
